@@ -1,6 +1,7 @@
 #include "elm_reply.h"
 #include <stdbool.h>
 #include <string.h>
+#include <stdio.h>
 
 #define REPLY_MAX 70u
 
@@ -113,4 +114,39 @@ elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void),
     if (rc <= 0 || strcmp(ack,"OK")) return ELM_FILTER_REINIT;
     if (!set) return ELM_FILTER_UNSUPPORTED;
     return *received > 0 && active() ? ELM_FILTER_OK : ELM_FILTER_READ_FAILED;
+}
+
+static bool capture_hex(const char *s, size_t n)
+{
+    if (!s || strlen(s)!=n) return false;
+    for (size_t j=0;j<n;j++) if (digit(s[j])<0) return false;
+    return true;
+}
+
+int elm_capture_line(char *out, size_t cap, int64_t start_ms, int64_t end_ms,
+                     const char *request, const char *tx_header, const char *rx_header,
+                     elm_capture_status_t status, const char *reply)
+{
+    static const char *const labels[]={"skipped","filter_unsupported","filter_reinit",
+        "read_failed","link_changed","bad_reply","framing_ok"};
+    static const char hex[]="0123456789ABCDEF";
+    if (!out || !cap || !request || !reply || start_ms<0 || end_ms<start_ms ||
+        (unsigned)status>=sizeof labels/sizeof labels[0]) return -1;
+    if (!((capture_hex(request,4) && !strncmp(request,"21",2)) ||
+          (capture_hex(request,6) && !strncmp(request,"22",2))) ||
+        !capture_hex(tx_header,3) || !capture_hex(rx_header,3) ||
+        digit(tx_header[0])>7 || digit(rx_header[0])>7) return -1;
+    size_t n=0;
+    while(n<256 && reply[n]) n++;
+    if (n>255 || (status==ELM_CAPTURE_FRAMING_OK && !n)) return -1;
+    int k=snprintf(out,cap,"%lld,C1:%s:%s:%s:%s:%lld,",
+                   (long long)end_ms,request,tx_header,rx_header,labels[status],(long long)start_ms);
+    if(k<0 || (size_t)k>=cap || cap-(size_t)k<2*n+2) return -1;
+    size_t pos=(size_t)k;
+    for(size_t j=0;j<n;j++) {
+        unsigned b=(unsigned char)reply[j];
+        out[pos++]=hex[b>>4];out[pos++]=hex[b&15];
+    }
+    out[pos++]='\n';out[pos]=0;
+    return (int)pos;
 }

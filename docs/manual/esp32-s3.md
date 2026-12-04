@@ -278,6 +278,8 @@ For a known fixed-length reply, optional tenth column ReplyPattern checks every 
 
 Rows sharing request, response length, and explicit receive filter are read together when pattern-checked and not injection inputs. Each row still validates its own pattern/formula. This does not change ordinary CSV definitions.
 
+Optional twelfth column ReplyCapture=1 enables research logging of filtered read-only service 21/22 replies (not injection inputs). The ordinary custom PID settings are unchanged. Captures start after the first ordinary drive row and are appended to the existing raw session file. There is a separate 2 MiB limit per session for these capture rows; a limit or write failure stops the custom capture and marks the session incomplete. The logger uses existing session flush and upload rules. Capture text is normalized by the ELM transaction layer, not a physical CAN trace. See the [Crafter research documentation](../CRAFTER_DPF.md) for the format and offline review.
+
 ### Fill-ups
 
 Enter each fill-up on the desktop app's Fuel page. The app sends them to the board, and the board corrects its fuel figures from what you pumped.

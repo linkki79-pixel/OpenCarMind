@@ -354,6 +354,56 @@ static void test_crafter_thermal_profile(void)
     for(size_t j=2;j<6;j++) CHECK(!custom_pid_decode(&pids[j],body,24,&v));
 }
 
+static void test_crafter_capture_profile(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n=custom_pids_load("../../examples/crafter-ba5176.capture.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==8);
+    if(n!=8) return;
+    unsigned groups=0;
+    for(size_t j=0;j<n;j++){
+        uint8_t mask=custom_pid_query_mask(pids,n,j);
+        if(!(mask&((1u<<j)-1))) groups++;
+        CHECK(mask==(j<2?3:j==2?4:j<6?0x38:j==6?0x40:0x80));
+        CHECK(pids[j].reply_capture && !pids[j].diesel_cylinders);
+        CHECK(pids[j].reply_bytes==26 && !strcmp(pids[j].reply_header,"7E8"));
+    }
+    CHECK(groups==5);
+    const char *path="/tmp/carmind_test_capture.csv";
+    FILE *f=fopen(path,"w");
+    fputs("2144,NoCapture,0,255,g,C,7E0,,5,080A**,7E8,\n"
+          "2144,Good,0,255,g,C,7E0,,5,080A**,7E8,1\n"
+          "2144,Invalid,0,255,g,C,7E0,,5,080A**,7E8,2\n"
+          "2144,NoFilter,0,255,g,C,7E0,,5,080A**,,1\n"
+          "0105,OtherMode,0,255,g,C,7E0,,5,080A**,7E8,1\n"
+          "214400,WrongLength,0,255,g,C,7E0,,6,080A**,7E8,1\n"
+          "2144,Injection,0,255,mg/cyc,C,7E0,5,5,080A**,7E8,1\n",f);
+    fclose(f);
+    n=custom_pids_load(path,pids,CUSTOM_PID_MAX);
+    CHECK(n==2 && !pids[0].reply_capture && pids[1].reply_capture);
+    CHECK(custom_pid_query_mask(pids,n,0)==3);
+    unlink(path);
+
+    char buf[ELM_CAPTURE_LINE_MAX];
+    const char *expected="150,C1:2145:7E0:7E8:framing_ok:100,363134353130464630300A\n";
+    int len=elm_capture_line(buf,sizeof buf,100,150,"2145","7E0","7E8",ELM_CAPTURE_FRAMING_OK,"614510FF00\n");
+    CHECK(len==(int)strlen(expected) && !strcmp(buf,expected));
+    CHECK(elm_capture_line(buf,sizeof buf,200,200,"2144","7E0","7E8",ELM_CAPTURE_SKIPPED,"")>0 &&
+          !strcmp(buf,"200,C1:2144:7E0:7E8:skipped:200,\n"));
+    CHECK(elm_capture_line(buf,sizeof buf,200,210,"2144","7E0","7E8",ELM_CAPTURE_READ_FAILED,"NO DATA\r\n?,")>0 &&
+          strstr(buf,",4E4F20444154410D0A3F2C\n"));
+    CHECK(elm_capture_line(buf,sizeof buf,100,99,"2145","7E0","7E8",ELM_CAPTURE_SKIPPED,"")<0);
+    CHECK(elm_capture_line(buf,sizeof buf,100,150,"2145","7E0","7E8",ELM_CAPTURE_FRAMING_OK,"")<0);
+    CHECK(elm_capture_line(buf,sizeof buf,100,150,"3101","7E0","7E8",ELM_CAPTURE_SKIPPED,"")<0);
+    CHECK(elm_capture_line(buf,sizeof buf,100,150,"2145","7E0","8E8",ELM_CAPTURE_SKIPPED,"")<0);
+    CHECK(elm_capture_line(buf,8,100,150,"2145","7E0","7E8",ELM_CAPTURE_FRAMING_OK,"6145")<0);
+    char maximum[257]; memset(maximum,'x',sizeof maximum);
+    maximum[255]=0;
+    CHECK(elm_capture_line(buf,sizeof buf,INT64_MAX-1,INT64_MAX,"2145","7E0","7E8",ELM_CAPTURE_FRAMING_OK,maximum)>0);
+    maximum[255]='x';maximum[256]=0;
+    CHECK(elm_capture_line(buf,sizeof buf,100,150,"2145","7E0","7E8",ELM_CAPTURE_FRAMING_OK,maximum)<0);
+}
+
 static void test_dtc_decode(void)
 {
     const uint8_t raw[] = {0x03, 0x00, 0x01, 0x71, 0x42, 0x02, 0xC1, 0x23, 0x00, 0x00};
@@ -930,6 +980,7 @@ int main(void)
     test_crafter_profile();
     test_crafter_regen_profile();
     test_crafter_thermal_profile();
+    test_crafter_capture_profile();
     test_dtc_decode();
     test_fault_engine();
     test_ecu_select();

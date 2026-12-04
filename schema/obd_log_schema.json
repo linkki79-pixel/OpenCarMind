@@ -694,9 +694,9 @@
     "columns": [
       "uptime_ms",
       "pid (e.g. 011C)",
-      "hex data bytes after the 41xx prefix"
+      "hex data bytes after the 41xx prefix, or C1 adapter reply text encoded as hex"
     ],
-    "desc": "Supported PIDs with no decoder in obd_fields.h, sampled slowly"
+    "desc": "Legacy 01xx rows contain PID data bytes. Opt-in C1:request:tx_header:rx_filter:status:start_ms rows contain hex-encoded adapter reply text; uptime_ms is the acquisition end. The filter is requested, not an observed sender ID."
   },
   "json": {
     "file": "sNNNNNN.json",
@@ -732,9 +732,13 @@
           "diesel_cylinders": "optional cylinder count for injection estimates",
           "reply_bytes": "optional expected application reply length including service and identifier",
           "reply_pattern": "optional data-byte validation pattern",
-          "reply_header": "optional adapter receive filter"
+          "reply_header": "optional adapter receive filter",
+          "reply_capture": "optional opt-in boolean for bounded C1 capture"
         }
       ],
+      "custom_capture_format": "optional C1",
+      "custom_capture_limit_bytes": "optional per-session capture byte limit",
+      "custom_capture_incomplete": "true if capture stopped on its limit or a write error; absence is not a completeness guarantee",
       "time_sync": {
         "epoch_ms": "0 if never synced",
         "uptime_ms": "uptime at sync"

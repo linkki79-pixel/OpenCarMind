@@ -11,7 +11,7 @@ The board writes everything under `/sdcard/obd/`.
 | `sessions/sNNNNNN.csv` | one row per OBD poll cycle, 88 columns (see below) |
 | `sessions/sNNNNNN.ml.csv` | one line per model run (see below) |
 | `sessions/sNNNNNN.pat` | one row per closed 10 s pattern window |
-| `sessions/sNNNNNN.raw` | raw hex of supported PIDs the firmware has no decoder for |
+| `sessions/sNNNNNN.raw` | raw hex of supported PIDs without a decoder; optional bounded custom reply capture (C1) |
 | `sessions/sNNNNNN.json` | session metadata: adapter, VIN, supported PIDs, trouble codes, counters |
 | `patterns.json` | the k-means pattern model, kept across drives |
 | `wifi.csv` | Wi-Fi networks to import (you create it) |

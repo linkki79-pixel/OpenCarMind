@@ -17,6 +17,7 @@ typedef struct {
     uint8_t reply_bytes;      /* opt-in: exact application reply length, including prefix */
     char reply_pattern[129];  /* optional two characters per data byte, excluding prefix */
     char reply_header[4];     /* optional explicit 11-bit receive filter */
+    bool reply_capture;      /* explicit research opt-in: store adapter replies in .raw */
 } custom_pid_t;
 
 /* Parse CONFIG path; returns number loaded (0 if the file is missing). Writes an example file if none exists. */

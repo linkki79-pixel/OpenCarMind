@@ -21,3 +21,14 @@ typedef enum {
 elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void),
                                       const char *header, const char *query,
                                       char *reply, size_t cap, uint32_t timeout_ms, int *received);
+/* A C1 capture row in the existing raw CSV. Bounded normalized adapter text,
+ * encoded as hex; the requested filter is NOT an observed CAN sender ID. */
+#define ELM_CAPTURE_LINE_MAX 640
+typedef enum {
+    ELM_CAPTURE_SKIPPED, ELM_CAPTURE_FILTER_UNSUPPORTED, ELM_CAPTURE_FILTER_REINIT,
+    ELM_CAPTURE_READ_FAILED, ELM_CAPTURE_LINK_CHANGED, ELM_CAPTURE_BAD_REPLY,
+    ELM_CAPTURE_FRAMING_OK
+} elm_capture_status_t;
+int elm_capture_line(char *out, size_t cap, int64_t start_ms, int64_t end_ms,
+                     const char *request, const char *tx_header, const char *rx_header,
+                     elm_capture_status_t status, const char *reply);

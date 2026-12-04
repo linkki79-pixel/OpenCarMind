@@ -5,6 +5,7 @@
 #include "esp_err.h"
 #include "sdkconfig.h"
 #include "status.h"
+#include "elm_reply.h"
 
 #define SDLOG_DIR          CONFIG_SDLOG_MOUNT_POINT "/obd"
 #define SDLOG_SESSIONS_DIR SDLOG_DIR "/sessions"
@@ -63,12 +64,16 @@ void sdlog_meta_set_clock_manual(int64_t epoch_ms, int64_t uptime_ms);
 void sdlog_meta_add_dtcs(int64_t uptime_ms, const char *dtcs);
 void sdlog_meta_set_faults(const char *insight, const char *ranked_codes, uint8_t max_severity);
 void sdlog_meta_set_custom(size_t idx, const char *cmd, const char *name, const char *unit, const char *formula, const char *header, uint8_t diesel_cylinders, uint8_t reply_bytes,
-                           const char *reply_pattern, const char *reply_header);
+                           const char *reply_pattern, const char *reply_header, bool reply_capture);
 /* Sets (or replaces) one top-level key of the session JSON to a JSON value given as text; invalid JSON is ignored. */
 void sdlog_meta_set_json(const char *key, const char *json);
 
 /* Raw hex of a supported PID the firmware does not decode: appended to sNNNNNN.raw as "uptime_ms,01XX,HEX". */
 void sdlog_write_raw(uint8_t pid, const char *hex);
+/* Opt-in bounded capture in existing .raw file. Only after first ordinary row. */
+void sdlog_write_custom_raw(int64_t start_ms, int64_t end_ms, const char *request,
+                            const char *tx_header, const char *rx_header,
+                            elm_capture_status_t status, const char *reply);
 
 /* Pattern layer files: one line per closed window in sNNNNNN.pat; the k-means model in /sdcard/obd/patterns.json. */
 void sdlog_write_pattern_window(uint32_t window_seq, int64_t start_ms, int64_t end_ms, uint16_t samples, int pattern_id,

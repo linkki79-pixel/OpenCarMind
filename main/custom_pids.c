@@ -138,6 +138,7 @@ static void write_example(const char *path)
           "# Optional ninth column ReplyBytes: exact application reply length incl. service/id; physical 11-bit CAN header required.\n"
           "# Optional tenth ReplyPattern: data bytes after prefix; hex pairs, ?? any, ** except FF, ++ except 00/FF.\n"
           "# Optional eleventh ReplyHeader: exact 11-bit CAN receive ID (requires ReplyBytes and ReplyPattern).\n"
+          "# Optional twelfth ReplyCapture=1: bounded research capture of filtered 21/22 reads.\n"
           "# Tire pressure (TPMS) is manufacturer specific: look up your make's mode-22 DIDs and add them here.\n"
           "ModePID,Description,Min,Max,Units,Formula,Header\n"
           "0133,Baro,0,255,kPa,A,0\n"
@@ -237,11 +238,11 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
         trim(line);
         if (!line[0] || line[0] == '#') continue;
         if (strncasecmp(line, "ModePID", 7) == 0) continue;
-        char *f7[11] = {0};
+        char *f7[12] = {0};
         int k = 0;
         char *p = line;
         f7[k++] = p;
-        while (k < 11 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
+        while (k < 12 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
         if (k < 6) { ESP_LOGW(TAG, "skip malformed line: %s", line); continue; }
         if (strchr(f7[k-1], ',')) { sys_event(EV_WARN, "Custom PID refused: extra CSV columns"); continue; }
         for (int i = 0; i < k; i++) trim(f7[i]);
@@ -294,7 +295,7 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
             }
             snprintf(c->reply_pattern, sizeof c->reply_pattern, "%s", f7[9]);
         }
-        if (k == 11 && f7[10][0]) {
+        if (k >= 11 && f7[10][0]) {
             if (!c->reply_pattern[0] || strlen(f7[10]) != 3 || !all_hex(f7[10]) ||
                 strtol(f7[10], NULL, 16) > 0x7FF || strtol(f7[10], NULL, 16) == 0x7DF ||
                 strcasecmp(f7[10], c->header) == 0) {
@@ -302,6 +303,14 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
                 continue;
             }
             snprintf(c->reply_header, sizeof c->reply_header, "%s", f7[10]);
+        }
+        if (k == 12 && f7[11][0]) {
+            if (strcmp(f7[11],"1") || !c->reply_header[0] || c->diesel_cylinders ||
+                !((L==4 && !strncmp(c->cmd,"21",2)) || (L==6 && !strncmp(c->cmd,"22",2)))) {
+                sys_event(EV_WARN,"Custom PID %s refused: invalid reply capture definition",c->cmd);
+                continue;
+            }
+            c->reply_capture = true;
         }
         char m[3] = {c->cmd[0], c->cmd[1], 0};
         int mode = (int)strtol(m, NULL, 16) + 0x40;

@@ -423,53 +423,77 @@ static bool custom_read_active(void)
     return s_link_up && !s_halt && !s_explore_req && !s_adapter_reinit;
 }
 
-static bool poll_custom(size_t idx)
+static bool poll_custom_read(size_t idx, uint8_t members, char *resp, size_t cap,
+                             elm_capture_status_t *capture_status)
 {
-    custom_pid_t *c = &s_custom[idx];
-    const bool strict = c->reply_bytes || c->diesel_cylinders;
-    const uint8_t members = custom_pid_query_mask(s_custom,s_custom_n,idx);
+    custom_pid_t *c=&s_custom[idx];
+    const bool strict=c->reply_bytes || c->diesel_cylinders;
+    *capture_status=ELM_CAPTURE_SKIPPED;
     if (strict) {
         STATUS_LOCK(); g_status.obd.custom_valid &= (uint8_t)~members; STATUS_UNLOCK();
     }
     if (!custom_read_active()) return false;
-    if (c->reply_bytes && strlen(s_default_header) != 3) return false;
+    if (c->reply_bytes && strlen(s_default_header)!=3) return false;
     if (c->header[0] && !s_default_header[0]) return false;
-    uint32_t epoch = s_link_epoch;
-    if (c->reply_header[0] && s_filter_blocked && s_filter_blocked_epoch == epoch) return false;
-    const char *hdr = c->header[0] ? c->header : s_poll_header;
-    if (strcmp(s_cur_header, hdr) != 0) set_header(hdr);
-    if (strcmp(s_cur_header, hdr) != 0 || !custom_read_active()) return false;
-    char resp[256];
-    int rc = -1;
+    uint32_t epoch=s_link_epoch;
+    if (c->reply_header[0] && s_filter_blocked && s_filter_blocked_epoch==epoch) return false;
+    const char *hdr=c->header[0] ? c->header : s_poll_header;
+    if (strcmp(s_cur_header,hdr)!=0) set_header(hdr);
+    if (strcmp(s_cur_header,hdr)!=0 || !custom_read_active()) return false;
+    int rc=-1;
     if (c->reply_header[0]) {
-        elm_filter_result_t f = elm_filtered_read(elm_transact,custom_read_active,c->reply_header,c->cmd,
-                                                   resp,sizeof resp,CONFIG_OBD_ELM_TIMEOUT_MS,&rc);
-        if (f == ELM_FILTER_UNSUPPORTED || f == ELM_FILTER_REINIT) {
-            s_filter_blocked = true;
-            s_filter_blocked_epoch = epoch;
-            /* All receive-filtered values are unavailable on this link, not only this group. */
-            uint8_t blocked = 0;
-            for (size_t j=0;j<s_custom_n;j++) if (s_custom[j].reply_header[0]) blocked |= (uint8_t)(1u << j);
+        elm_filter_result_t f=elm_filtered_read(elm_transact,custom_read_active,c->reply_header,c->cmd,
+                                                 resp,cap,CONFIG_OBD_ELM_TIMEOUT_MS,&rc);
+        if (f==ELM_FILTER_UNSUPPORTED || f==ELM_FILTER_REINIT) {
+            s_filter_blocked=true;
+            s_filter_blocked_epoch=epoch;
+            uint8_t blocked=0;
+            for(size_t j=0;j<s_custom_n;j++) if(s_custom[j].reply_header[0]) blocked|=(uint8_t)(1u<<j);
             STATUS_LOCK(); g_status.obd.custom_valid &= (uint8_t)~blocked; STATUS_UNLOCK();
             sys_event(EV_WARN,"Custom PID receive filter unavailable; disabled for this adapter link");
         }
-        if (f == ELM_FILTER_REINIT) s_adapter_reinit = true;
-        if (f != ELM_FILTER_OK) return false;
-    } else rc = elm_transact(c->cmd, resp, sizeof resp, CONFIG_OBD_ELM_TIMEOUT_MS);
-    if (rc <= 0 || resp_is_error(resp) || !custom_read_active() || s_link_epoch != epoch) return false;
+        if (f==ELM_FILTER_REINIT) s_adapter_reinit=true;
+        if (f!=ELM_FILTER_OK) {
+            *capture_status=f==ELM_FILTER_UNSUPPORTED ? ELM_CAPTURE_FILTER_UNSUPPORTED :
+                            f==ELM_FILTER_REINIT ? ELM_CAPTURE_FILTER_REINIT : ELM_CAPTURE_READ_FAILED;
+            return false;
+        }
+    } else rc=elm_transact(c->cmd,resp,cap,CONFIG_OBD_ELM_TIMEOUT_MS);
+    if (!custom_read_active() || s_link_epoch!=epoch) {
+        *capture_status=ELM_CAPTURE_LINK_CHANGED; return false;
+    }
+    if (rc<=0 || resp_is_error(resp)) {
+        *capture_status=ELM_CAPTURE_READ_FAILED; return false;
+    }
     uint8_t b[64];
-    int n = strict ? elm_reply_data(resp, c->prefix, c->reply_bytes, b, sizeof b)
-                   : bytes_after_prefix(resp, c->prefix, b, sizeof b, NULL, 0);
-    if (n <= 0) return false;
+    int n=strict ? elm_reply_data(resp,c->prefix,c->reply_bytes,b,sizeof b)
+                 : bytes_after_prefix(resp,c->prefix,b,sizeof b,NULL,0);
+    if (n<=0) { *capture_status=ELM_CAPTURE_BAD_REPLY; return false; }
+    /* Framing is not a statement that all field patterns or physical values are valid. */
+    *capture_status=ELM_CAPTURE_FRAMING_OK;
     float values[CUSTOM_PID_MAX];
-    uint8_t valid = 0;
-    for (size_t j=0;j<s_custom_n;j++)
-        if ((members & (1u << j)) && custom_pid_decode(&s_custom[j],b,(size_t)n,&values[j])) valid |= (uint8_t)(1u << j);
+    uint8_t valid=0;
+    for(size_t j=0;j<s_custom_n;j++)
+        if ((members&(1u<<j)) && custom_pid_decode(&s_custom[j],b,(size_t)n,&values[j])) valid|=(uint8_t)(1u<<j);
     STATUS_LOCK();
-    for (size_t j=0;j<s_custom_n;j++) if (valid & (1u << j)) g_status.obd.custom[j] = values[j];
-    g_status.obd.custom_valid |= valid;
+    for(size_t j=0;j<s_custom_n;j++) if(valid&(1u<<j)) g_status.obd.custom[j]=values[j];
+    g_status.obd.custom_valid|=valid;
     STATUS_UNLOCK();
-    return (valid & (1u << idx)) != 0;
+    return (valid&(1u<<idx))!=0;
+}
+
+static bool poll_custom(size_t idx)
+{
+    custom_pid_t *c=&s_custom[idx];
+    uint8_t members=custom_pid_query_mask(s_custom,s_custom_n,idx);
+    bool capture=false;
+    for(size_t j=0;j<s_custom_n;j++) if((members&(1u<<j)) && s_custom[j].reply_capture) capture=true;
+    int64_t started=esp_timer_get_time()/1000;
+    char resp[256]="";
+    elm_capture_status_t status;
+    bool ok=poll_custom_read(idx,members,resp,sizeof resp,&status);
+    if (capture) sdlog_write_custom_raw(started,esp_timer_get_time()/1000,c->cmd,c->header,c->reply_header,status,resp);
+    return ok;
 }
 
 static void poll_dtcs(void)
@@ -790,7 +814,7 @@ static bool elm_initialise(void)
     for (size_t i = 0; i < s_custom_n; i++)
         sdlog_meta_set_custom(i, s_custom[i].cmd, s_custom[i].name, s_custom[i].unit, s_custom[i].formula, s_custom[i].header,
                               s_custom[i].diesel_cylinders, s_custom[i].reply_bytes,
-                              s_custom[i].reply_pattern, s_custom[i].reply_header);
+                              s_custom[i].reply_pattern, s_custom[i].reply_header, s_custom[i].reply_capture);
     return true;
 }
 

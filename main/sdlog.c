@@ -76,6 +76,10 @@ static const char CSV_HEADER[] =
 static FILE    *s_raw;
 static char     s_raw_path[96];
 static uint64_t s_raw_bytes, s_raw_synced;
+#define CUSTOM_CAPTURE_LIMIT (2u*1024u*1024u)
+static uint32_t s_custom_capture_bytes;
+static bool s_custom_capture_stopped;
+static char s_custom_capture_line[ELM_CAPTURE_LINE_MAX]; /* logger lock protects buffer */
 static FILE    *s_pat;
 static char     s_pat_path[96];
 static uint64_t s_pat_bytes, s_pat_synced;
@@ -310,6 +314,8 @@ static esp_err_t open_session_locked(void)
     s_rows = 0;
     s_bytes = s_synced = strlen(CSV_HEADER);
     s_raw_bytes = s_raw_synced = s_pat_bytes = s_pat_synced = s_ml_bytes = s_ml_synced = 0;
+    s_custom_capture_bytes = 0;
+    s_custom_capture_stopped = false;
     s_last_sync_ms = esp_timer_get_time() / 1000;
 
     uint8_t mac[6] = {0};
@@ -802,6 +808,49 @@ void sdlog_write_raw(uint8_t pid, const char *hex)
     xSemaphoreGive(s_lock);
 }
 
+void sdlog_write_custom_raw(int64_t start_ms, int64_t end_ms, const char *request,
+                            const char *tx_header, const char *rx_header,
+                            elm_capture_status_t status, const char *reply)
+{
+    if (!s_ok || s_quiesced) return;
+    bool stopped=false;
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    /* Do not mix capture-only attempts into a session reused before its first ordinary row. */
+    if (!s_open || !s_rows || s_custom_capture_stopped || s_quiesced) {
+        xSemaphoreGive(s_lock); return;
+    }
+    int n=elm_capture_line(s_custom_capture_line,sizeof s_custom_capture_line,
+                           start_ms,end_ms,request,tx_header,rx_header,status,reply);
+    if (n<=0) { xSemaphoreGive(s_lock); return; }
+    if ((uint32_t)n > CUSTOM_CAPTURE_LIMIT-s_custom_capture_bytes) {
+        stopped=true;
+    } else {
+        if (!s_raw) {
+            SDLOG_DRIVE_PATH(s_raw_path, "/s%06lu.raw", (unsigned long)s_session);
+            s_raw=fopen(s_raw_path,"a");
+            if (s_raw) {
+                if (fputs("uptime_ms,pid,hex\n",s_raw)<0) stopped=true;
+                else s_raw_bytes=18;
+            }
+        }
+        if (!stopped && s_raw && fputs(s_custom_capture_line,s_raw)>=0) {
+            s_raw_bytes+=(uint32_t)n;
+            s_custom_capture_bytes+=(uint32_t)n;
+            s_unsaved=true;
+            s_last_write_ms=esp_timer_get_time()/1000;
+        } else stopped=true;
+    }
+    if (stopped) {
+        s_custom_capture_stopped=true;
+        if (s_meta) {
+            cJSON_AddBoolToObject(s_meta,"custom_capture_incomplete",true);
+            s_unsaved=true; /* saved via existing periodic metadata flush */
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (stopped) sys_event(EV_WARN,"Custom reply capture stopped: limit or storage error");
+}
+
 void sdlog_set_window_seq(uint32_t seq) { s_window_seq = seq; }
 
 void sdlog_write_pattern_window(uint32_t window_seq, int64_t start_ms, int64_t end_ms, uint16_t samples, int pattern_id,
@@ -1228,7 +1277,7 @@ void sdlog_meta_set_json(const char *key, const char *json)
 }
 
 void sdlog_meta_set_custom(size_t idx, const char *cmd, const char *name, const char *unit, const char *formula, const char *header, uint8_t diesel_cylinders, uint8_t reply_bytes,
-                           const char *reply_pattern, const char *reply_header)
+                           const char *reply_pattern, const char *reply_header, bool reply_capture)
 {
     if (!s_meta) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -1245,6 +1294,13 @@ void sdlog_meta_set_custom(size_t idx, const char *cmd, const char *name, const 
     if (reply_bytes) cJSON_AddNumberToObject(e, "reply_bytes", reply_bytes);
     if (reply_pattern[0]) cJSON_AddStringToObject(e, "reply_pattern", reply_pattern);
     if (reply_header[0]) cJSON_AddStringToObject(e, "reply_header", reply_header);
+    if (reply_capture) {
+        cJSON_AddBoolToObject(e,"reply_capture",true);
+        if (!cJSON_HasObjectItem(s_meta,"custom_capture_format")) {
+            cJSON_AddStringToObject(s_meta,"custom_capture_format","C1");
+            cJSON_AddNumberToObject(s_meta,"custom_capture_limit_bytes",CUSTOM_CAPTURE_LIMIT);
+        }
+    }
     cJSON_AddItemToArray(arr, e);
     meta_flush_locked();
     xSemaphoreGive(s_lock);
