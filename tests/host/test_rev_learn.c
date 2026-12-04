@@ -12,6 +12,8 @@
 #include "rev_learn.h"
 #include "rev_diesel.h"
 #include "rev_diesel_store.h"
+#include "rev_diesel_cycle.h"
+#include "elm_reply.h"
 #include "events.h"
 void sys_event(event_level_t level,const char *fmt,...) {(void)level;(void)fmt;}
 #include "rev_torque.h"
@@ -1002,6 +1004,8 @@ static void test_diesel_store(void)
     printf("diesel checkpoint: %u/%zu torn-write offsets recovered from previous generation\n",cuts,sizeof bytes);
 }
 
+#include "diesel_cycle_cases.h"
+
 int main(void)
 {
     verbose = getenv("REV_VERBOSE") != NULL;
@@ -1021,6 +1025,10 @@ int main(void)
     test_diesel_store_key();
     test_diesel_checkpoint();
     test_diesel_store();
+    test_diesel_cycle_gate();
+    test_diesel_cycle_drive();
+    test_diesel_trip_barriers();
+    test_diesel_cycle_stress();
     test_phys_maf_fault();
     test_torque();
     test_tank_file();

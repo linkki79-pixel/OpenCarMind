@@ -92,6 +92,15 @@ bool rev_diesel_observe(rev_diesel_t *m,const rev_diesel_input_t *in,
         memset(m->cells,0,sizeof m->cells);
         m->source=source;m->seen_label=false;
     }
+    /* Zero/cut is a measured fuel state, not a training target for a
+       positive-fuel fit. A cut at this feature key contradicts its support;
+       discard that candidate, including partial training. Do not mix zero
+       into the next positive mean or infer a cut from features alone. */
+    if(lph<=0.1f){
+        rev_diesel_cell_t *c=find_cell(m,key,now_ms,false);
+        if(c&&c->train_n){memset(c,0,sizeof *c);m->invalidated++;}
+        return false;
+    }
     if(m->seen_label && now_ms-m->last_label_ms<REV_DIESEL_LABEL_INTERVAL_MS){
         /* Correlated labels do not train. A fresh contradiction can still
            disqualify an already validated estimate immediately. */

@@ -675,7 +675,7 @@
       {
         "name": "trip_km",
         "type": "number",
-        "desc": "Distance this drive, km, counted while the fuel rate was known"
+        "desc": "Distance this drive, km, counted while the fuel rate was known; diesel uses consecutive fresh endpoints only"
       },
       {
         "name": "trip_fuel_l",
