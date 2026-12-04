@@ -70,6 +70,8 @@ void rev_diesel_cycle(rev_diesel_t *m,const diesel_cycle_t *c,econ_in_t *in)
     in->diesel_ecu_ok=proxy;
     if(proxy)in->diesel_ecu_lph=c->proxy.value;
     if(!c->learning)return;
+    rev_diesel_label_t expected=c->pid_supported?REV_DIESEL_LABEL_PID:REV_DIESEL_LABEL_ECU_PROXY;
+    if(m->source!=expected)m->latest_label_positive=false;
     bool primary_ok=c->pid_supported?direct:proxy;
     const diesel_read_t *primary=c->pid_supported?&c->rate:&c->proxy;
     bool bad=barrier(primary,primary_ok,now) || (primary_ok&&primary->value>120);
@@ -88,8 +90,8 @@ void rev_diesel_cycle(rev_diesel_t *m,const diesel_cycle_t *c,econ_in_t *in)
         f=(rev_diesel_input_t){REV_DIESEL_FEATURE_INJECTION_REQUEST,c->rpm.value,c->request.value,0};
     }else return;
     if(primary_ok){
-        if(!bad)rev_diesel_observe(m,&f,c->pid_supported?REV_DIESEL_LABEL_PID:REV_DIESEL_LABEL_ECU_PROXY,primary->value,now);
-    }else if(!bad&&!direct&&!proxy){
+        if(!bad)rev_diesel_observe(m,&f,expected,primary->value,now);
+    }else if(!bad&&!direct&&!proxy&&m->source==expected){
         /* Missing (not attempted or explicit NO DATA) permits a validated
            fit. A malformed/stale secondary proxy must not be hidden either. */
         if(!barrier(&c->proxy,proxy,now))

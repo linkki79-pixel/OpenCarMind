@@ -17,12 +17,15 @@ int elm_vehicle_info(const char *reply,uint8_t pid,size_t item_size,
 
 typedef int (*elm_reply_tx_t)(const char *, char *, size_t, uint32_t);
 typedef enum {
-    ELM_FILTER_OK, ELM_FILTER_READ_FAILED, ELM_FILTER_UNSUPPORTED, ELM_FILTER_REINIT
+    ELM_FILTER_OK, ELM_FILTER_READ_FAILED, ELM_FILTER_UNSUPPORTED, ELM_FILTER_REINIT,
+    ELM_FILTER_LINK_CHANGED
 } elm_filter_result_t;
-/* Apply an explicit receive filter, read once, and ALWAYS attempt restoration.
- * The caller must stop ordinary polling and reset the adapter on REINIT.
+/* Apply an explicit receive filter, read once, and restore on the SAME link.
+ * active may turn false for a stop/search; same_link remains true until the
+ * transport epoch changes or the link goes down. Never restore on a new link.
+ * The caller must stop polling and confirm reset on REINIT or LINK_CHANGED.
  * This sequence is for the single owning OBD task, not concurrent transactions. */
-elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void),
+elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void), bool (*same_link)(void),
                                       const char *header, const char *query,
                                       char *reply, size_t cap, uint32_t timeout_ms, int *received);
 /* Bounded, read-only Mode 09 capability/identity acquisition. Never invent
@@ -40,7 +43,7 @@ typedef struct {
     uint8_t bitmap[4], vin[17], calids[64], cvns[16];
     uint8_t calid_count, cvn_count;
 } elm_vehicle_identity_t;
-elm_identity_result_t elm_read_vehicle_identity(elm_reply_tx_t tx,bool (*active)(void),
+elm_identity_result_t elm_read_vehicle_identity(elm_reply_tx_t tx,bool (*active)(void),bool (*same_link)(void),
     const char *rx,const char *broadcast_vin,uint32_t timeout_ms,elm_vehicle_identity_t *out);
 const char *elm_identity_result_name(elm_identity_result_t result);
 

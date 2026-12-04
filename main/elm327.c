@@ -43,7 +43,7 @@ static const char *TAG = "elm";
 
 static StreamBufferHandle_t s_rx;
 static EventGroupHandle_t   s_ev;
-static volatile bool        s_link_up;
+static _Atomic bool          s_link_up;
 static volatile bool        s_halt;        /* the user asked to stop (BOOT held for power-off): no polling, no new drive */
 static volatile bool        s_in_drive;    /* the poll loop is running */
 #define ECU_QUIET_US        (15 * 1000000LL)   /* no answer for this long ends the drive (ignition off) */
@@ -182,7 +182,8 @@ static volatile bool     s_explore_req, s_exploring;
 static char              s_explore_hdr[12];   /* engine address found by the last search, "" = none */
 static char              s_explore_proto;     /* protocol digit that answered when auto search did not, 0 = auto */
 EXT_RAM_BSS_ATTR static char s_explore_json[256];
-static volatile uint32_t s_link_epoch;
+static _Atomic uint32_t s_link_epoch;
+static uint32_t s_obd_epoch;          /* bound once by the owning OBD task per attempt */
 static volatile int64_t  s_link_up_ms;
 static bool s_adapter_reinit;       /* receive filter could not be restored; no more OBD commands this drive */
 static bool s_filter_blocked;
@@ -220,19 +221,32 @@ void elm_link_changed(bool up)
     if (up) xEventGroupSetBits(s_ev, LINK_UP_BIT);
 }
 
+/* A polling/search attempt belongs to one subscribed adapter connection.
+   A new link must begin a new attempt, not finish the old one. */
+static bool obd_link_current(void)
+{
+    return s_link_up&&s_link_epoch==s_obd_epoch;
+}
+
 int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_ms)
 {
-    if (!s_link_up) return -2;
+    if(!cmd||!resp||!resp_sz)return -1;
+    resp[0]=0;
+    if (!obd_link_current()) return -2;
     /* bounded: one transaction holds the lock for at most timeout_ms, so waiting longer than that means it is stuck */
     if (xSemaphoreTake(s_txn_lock, pdMS_TO_TICKS(timeout_ms + 1000)) != pdTRUE) {
         ESP_LOGW(TAG, "ELM busy, '%s' skipped", cmd);
         return -1;
     }
+    if(!obd_link_current()){
+        xSemaphoreGive(s_txn_lock);
+        return -2;
+    }
     xStreamBufferReset(s_rx);
 
     char tx[48];
     int n = snprintf(tx, sizeof tx, "%s\r", cmd);
-    if (obd_ble_write((const uint8_t *)tx, n) != 0) {
+    if (n<0 || (size_t)n>=sizeof tx || !obd_link_current() || obd_ble_write((const uint8_t *)tx, (size_t)n, s_obd_epoch) != 0) {
         xSemaphoreGive(s_txn_lock);
         return -2;
     }
@@ -243,9 +257,15 @@ int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_m
     bool overflow = false;
     while (!got_prompt) {
         int64_t left = deadline - esp_timer_get_time();
-        if (left <= 0 || !s_link_up) break;
+        if (left <= 0 || !obd_link_current()) break;
         uint8_t chunk[64];
-        size_t r = xStreamBufferReceive(s_rx, chunk, sizeof chunk, pdMS_TO_TICKS(left / 1000 + 1));
+        /* Wake periodically even without bytes so disconnects do not hold
+           an old attempt open for the entire adapter timeout. */
+        TickType_t wait=pdMS_TO_TICKS(left/1000+1),limit=pdMS_TO_TICKS(100);
+        if(wait>limit)wait=limit;
+        if(!wait)wait=1;
+        size_t r = xStreamBufferReceive(s_rx, chunk, sizeof chunk, wait);
+        if(!obd_link_current())break;
         for (size_t i = 0; i < r; i++) {
             char c = (char)chunk[i];
             if (c == '>') { got_prompt = true; break; }
@@ -258,10 +278,11 @@ int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_m
     xSemaphoreGive(s_txn_lock);
     sched_kick();             /* a bounded step finished: the poll cycle is slow at worst, not hung */
 
+    if(!obd_link_current()){resp[0]=0;return -2;}
     if (overflow) { ESP_LOGW(TAG, "truncated reply on %s", cmd); return -1; }
     if (!got_prompt) {
         ESP_LOGW(TAG, "timeout on '%s' (got '%s')", cmd, resp);
-        return s_link_up ? -1 : -2;
+        return obd_link_current() ? -1 : -2;
     }
 #if BOARD_MOSAICO
     if (cmd[0] == '0' && cmd[1] == '1')                 /* mode 01 requests only: their round trip is the link head's input */
@@ -484,7 +505,7 @@ static void set_header(const char *hdr)
 
 static bool custom_read_active(void)
 {
-    return s_link_up && !s_halt && !s_explore_req && !s_adapter_reinit;
+    return obd_link_current() && !s_halt && !s_explore_req && !s_adapter_reinit;
 }
 
 static bool poll_custom_read(size_t idx, uint8_t members, char *resp, size_t cap,
@@ -507,8 +528,13 @@ static bool poll_custom_read(size_t idx, uint8_t members, char *resp, size_t cap
     if (strcmp(s_cur_header,hdr)!=0 || !custom_read_active()) return false;
     int rc=-1;
     if (c->reply_header[0]) {
-        elm_filter_result_t f=elm_filtered_read(elm_transact,custom_read_active,c->reply_header,c->cmd,
+        elm_filter_result_t f=elm_filtered_read(elm_transact,custom_read_active,obd_link_current,c->reply_header,c->cmd,
                                                  resp,cap,CONFIG_OBD_ELM_TIMEOUT_MS,&rc);
+        if(f==ELM_FILTER_LINK_CHANGED){
+            s_adapter_reinit=true;
+            *capture_status=ELM_CAPTURE_LINK_CHANGED;
+            return false;
+        }
         if (f==ELM_FILTER_UNSUPPORTED || f==ELM_FILTER_REINIT) {
             s_filter_blocked=true;
             s_filter_blocked_epoch=epoch;
@@ -776,12 +802,13 @@ static void diesel_identify_storage(const char *protocol,const char *broadcast_v
     s_diesel_identity_epoch=s_link_epoch;
     set_header(s_poll_header);
     if(strcmp(s_cur_header,s_poll_header))return;
-    s_diesel_id_result=elm_read_vehicle_identity(elm_transact,diesel_identity_active,
+    s_diesel_id_result=elm_read_vehicle_identity(elm_transact,diesel_identity_active,obd_link_current,
         rx,broadcast_vin,CONFIG_OBD_ELM_TIMEOUT_MS,&id);
     s_diesel_id_bitmap_known=id.bitmap_known;s_diesel_id_vin_read=id.vin_read;
     memcpy(s_diesel_id_bitmap,id.bitmap,4);
     s_diesel_id_calids=id.calid_count;s_diesel_id_cvns=id.cvn_count;
-    if(s_diesel_id_result==ELM_IDENT_FILTER_REINIT)s_adapter_reinit=true;
+    if(s_diesel_id_result==ELM_IDENT_FILTER_REINIT||
+       (s_diesel_id_result==ELM_IDENT_LINK_CHANGED&&!obd_link_current()))s_adapter_reinit=true;
     if(s_diesel_id_result!=ELM_IDENT_COMPLETE||!diesel_identity_active()){
         if(s_diesel_id_result==ELM_IDENT_CVN_UNSUPPORTED)
             sys_event(EV_INFO,"Diesel memory: CVN not advertised; session only");
@@ -1250,10 +1277,11 @@ static void obd_task(void *arg)
         xEventGroupWaitBits(s_ev, LINK_UP_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
         vTaskDelay(pdMS_TO_TICKS(300));
         if (s_halt) continue;                                     /* stopped for power-off: wait for elm_resume() */
-        if (s_explore_req && s_link_up) run_explore();
+        s_obd_epoch=s_link_epoch;
+        uint32_t drive_epoch=s_obd_epoch;
+        if (s_explore_req && obd_link_current()) run_explore();
 
-        uint32_t drive_epoch=s_link_epoch;
-        if (!elm_initialise() || !s_link_up || drive_epoch!=s_link_epoch) {
+        if (!obd_link_current() || !elm_initialise() || !obd_link_current()) {
             if (s_link_up) {
                 vTaskDelay(pdMS_TO_TICKS(s_explore_req ? 10 : 5000));
                 if (s_link_up) xEventGroupSetBits(s_ev, LINK_UP_BIT);

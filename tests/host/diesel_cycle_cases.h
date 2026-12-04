@@ -280,6 +280,39 @@ static void test_diesel_ba_poll_cadence(void)
 #undef SUP
 }
 
+/* A learned cell is tied to the source even before the first label from
+ * a newly selected source arrives. Missing data must not borrow a fit. */
+static void test_diesel_source_transition(void)
+{
+    static rev_diesel_t m;
+    rev_diesel_init(&m);
+    fuel_src_t src;
+    for(unsigned j=0;j<24;j++){
+        diesel_cycle_t c=replay_standard(j*3000,100,0,true,"415E0050",8);
+        CHECK(replay_pick(&m,&c,&src)==4&&src==FUEL_PID);
+    }
+    CHECK(m.source==REV_DIESEL_LABEL_PID&&rev_diesel_ready_cells(&m)==1);
+    diesel_cycle_t c=replay_standard(72000,100,0,true,"NO DATA",7);
+    CHECK(replay_pick(&m,&c,&src)==4&&src==FUEL_DIESEL_LEARNED);
+    unsigned labels=m.labels;
+    c=replay_standard(75000,100,0,true,"NO DATA",7);
+    c.pid_supported=false;c.rate=(diesel_read_t){0};
+    CHECK(replay_pick(&m,&c,&src)<0&&src==FUEL_NONE&&m.labels==labels);
+    c=replay_standard(78000,100,0,true,"NO DATA",7);
+    CHECK(replay_pick(&m,&c,&src)<0&&src==FUEL_NONE&&m.labels==labels);
+    /* A real label from the newly selected source replaces the old
+       cells; the old PID mean cannot answer its next missing sample. */
+    c=replay_standard(81000,100,0,true,"NO DATA",7);
+    c.pid_supported=false;c.rate=(diesel_read_t){0};
+    c.proxy=(diesel_read_t){DIESEL_VALID,7,c.now_ms-100,c.now_ms};
+    CHECK(replay_pick(&m,&c,&src)==7&&src==FUEL_DIESEL_ECU);
+    CHECK(m.source==REV_DIESEL_LABEL_ECU_PROXY&&m.source_changes==1&&
+          m.labels==labels+1&&rev_diesel_ready_cells(&m)==0);
+    c=replay_standard(84000,100,0,true,"NO DATA",7);
+    c.pid_supported=false;c.rate=(diesel_read_t){0};
+    CHECK(replay_pick(&m,&c,&src)<0&&src==FUEL_NONE&&m.labels==labels+1);
+}
+
 static void test_diesel_trip_barriers(void)
 {
     diesel_trip_sample_t p={0};

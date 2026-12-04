@@ -26,7 +26,7 @@ void      obd_ble_adapter_confirmed(void);
 /* Called by elm327.c when the device never answered like an ELM327: drops it, and skips it for a while if unsaved. */
 void      obd_ble_adapter_rejected(const char *why);
 /* Transport write used by elm327.c; splits to the ATT MTU; returns 0 on success. */
-int       obd_ble_write(const uint8_t *data, size_t len);
+int       obd_ble_write(const uint8_t *data, size_t len, uint32_t link_epoch);
 #if CONFIG_OBD_BLE_PAIR_CONFIRM
 /* Connection search. user = true (Find OBD, the BOOT double-click): clears the failure skip list and the unanswered
    questions and, for 90 s, lets a different adapter be offered next to the saved one. user = false (the automatic search):

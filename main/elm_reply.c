@@ -109,23 +109,28 @@ int elm_vehicle_info(const char *reply,uint8_t pid,size_t item_size,
     memcpy(out,b+1,(size_t)n-1);return b[0];
 }
 
-elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void),
+elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void), bool (*same_link)(void),
                                       const char *header, const char *query,
                                       char *reply, size_t cap, uint32_t timeout_ms, int *received)
 {
-    if (!tx || !active || !header || strlen(header) != 3 || !query || !reply || !cap || !received)
+    if (!tx || !active || !same_link || !header || strlen(header) != 3 || !query || !reply || !cap || !received)
         return ELM_FILTER_READ_FAILED;
     if (digit(header[0]) < 0 || digit(header[0]) > 7 || digit(header[1]) < 0 || digit(header[2]) < 0)
         return ELM_FILTER_READ_FAILED;
     *received = -1;
+    if (!same_link()) return ELM_FILTER_LINK_CHANGED;
     if (!active()) return ELM_FILTER_READ_FAILED;
     char cmd[9] = "ATCRA", ack[64];
     memcpy(cmd+5,header,3);
     cmd[8] = 0;
     int rc = tx(cmd,ack,sizeof ack,timeout_ms);
+    if (!same_link()) return ELM_FILTER_LINK_CHANGED;
     bool set = rc > 0 && !strcmp(ack,"OK");
     if (set && active()) *received = tx(query,reply,cap,timeout_ms);
+    if (!same_link()) { *received=-1; return ELM_FILTER_LINK_CHANGED; }
+    /* Stop/search on the same connection still requires restoration. */
     rc = tx("ATCRA",ack,sizeof ack,timeout_ms);
+    if (!same_link()) { *received=-1; return ELM_FILTER_LINK_CHANGED; }
     if (rc <= 0 || strcmp(ack,"OK")) return ELM_FILTER_REINIT;
     if (!set) return ELM_FILTER_UNSUPPORTED;
     return *received > 0 && active() ? ELM_FILTER_OK : ELM_FILTER_READ_FAILED;
@@ -140,27 +145,28 @@ const char *elm_identity_result_name(elm_identity_result_t result)
     return (unsigned)result<sizeof names/sizeof names[0]?names[result]:"unknown";
 }
 
-static elm_identity_result_t identity_query(elm_reply_tx_t tx,bool (*active)(void),
+static elm_identity_result_t identity_query(elm_reply_tx_t tx,bool (*active)(void),bool (*same_link)(void),
     const char *rx,const char *cmd,char *reply,size_t cap,uint32_t timeout,bool *complete)
 {
-    if(!active())return ELM_IDENT_LINK_CHANGED;
+    if(!same_link()||!active())return ELM_IDENT_LINK_CHANGED;
     reply[0]=0;int received=-1;
-    elm_filter_result_t f=elm_filtered_read(tx,active,rx,cmd,reply,cap,timeout,&received);
+    elm_filter_result_t f=elm_filtered_read(tx,active,same_link,rx,cmd,reply,cap,timeout,&received);
     *complete=f==ELM_FILTER_OK;
     if(f==ELM_FILTER_REINIT)return ELM_IDENT_FILTER_REINIT;
-    if(!active())return ELM_IDENT_LINK_CHANGED;
+    if(f==ELM_FILTER_LINK_CHANGED)return ELM_IDENT_LINK_CHANGED;
+    if(!same_link()||!active())return ELM_IDENT_LINK_CHANGED;
     if(f==ELM_FILTER_UNSUPPORTED)return ELM_IDENT_FILTER_UNSUPPORTED;
     return ELM_IDENT_NOT_ATTEMPTED;
 }
 
-elm_identity_result_t elm_read_vehicle_identity(elm_reply_tx_t tx,bool (*active)(void),
+elm_identity_result_t elm_read_vehicle_identity(elm_reply_tx_t tx,bool (*active)(void),bool (*same_link)(void),
     const char *rx,const char *broadcast_vin,uint32_t timeout_ms,elm_vehicle_identity_t *out)
 {
     if(!out)return ELM_IDENT_NOT_ATTEMPTED;
     memset(out,0,sizeof *out);
-    if(!tx||!active||!rx||!broadcast_vin)return ELM_IDENT_NOT_ATTEMPTED;
+    if(!tx||!active||!same_link||!rx||!broadcast_vin)return ELM_IDENT_NOT_ATTEMPTED;
     char reply[256];bool complete;
-    elm_identity_result_t r=identity_query(tx,active,rx,"0900",reply,sizeof reply,timeout_ms,&complete);
+    elm_identity_result_t r=identity_query(tx,active,same_link,rx,"0900",reply,sizeof reply,timeout_ms,&complete);
     if(r!=ELM_IDENT_NOT_ATTEMPTED)return r;
     uint8_t b[5];
     if(complete&&elm_reply_data(reply,"4900",7,b,sizeof b)==5&&b[0]==1){
@@ -173,20 +179,20 @@ elm_identity_result_t elm_read_vehicle_identity(elm_reply_tx_t tx,bool (*active)
            data, an ambiguous sender, timeout or transport failure. */
         return ELM_IDENT_BITMAP_INVALID;
     }
-    r=identity_query(tx,active,rx,"0902",reply,sizeof reply,timeout_ms,&complete);
+    r=identity_query(tx,active,same_link,rx,"0902",reply,sizeof reply,timeout_ms,&complete);
     if(r!=ELM_IDENT_NOT_ATTEMPTED)return r;
     if(!complete||elm_vehicle_info(reply,2,17,out->vin,sizeof out->vin,1)!=1)
         return ELM_IDENT_VIN_UNAVAILABLE;
     out->vin_read=true;
     if(broadcast_vin[0]&&(strlen(broadcast_vin)!=17||memcmp(out->vin,broadcast_vin,17)))
         return ELM_IDENT_VIN_CONFLICT;
-    r=identity_query(tx,active,rx,"0904",reply,sizeof reply,timeout_ms,&complete);
+    r=identity_query(tx,active,same_link,rx,"0904",reply,sizeof reply,timeout_ms,&complete);
     if(r!=ELM_IDENT_NOT_ATTEMPTED)return r;
     int n=complete?elm_vehicle_info(reply,4,16,out->calids,sizeof out->calids,4):-1;
     if(n<=0)return ELM_IDENT_CALID_UNAVAILABLE;
     out->calid_count=(uint8_t)n;
     if(out->bitmap_known&&!(out->bitmap[0]&0x04))return ELM_IDENT_CVN_UNSUPPORTED;
-    r=identity_query(tx,active,rx,"0906",reply,sizeof reply,timeout_ms,&complete);
+    r=identity_query(tx,active,same_link,rx,"0906",reply,sizeof reply,timeout_ms,&complete);
     if(r!=ELM_IDENT_NOT_ATTEMPTED)return r;
     n=complete?elm_vehicle_info(reply,6,4,out->cvns,sizeof out->cvns,4):-1;
     if(n<=0)return ELM_IDENT_CVN_UNAVAILABLE;

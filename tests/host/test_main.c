@@ -149,7 +149,7 @@ static void test_vehicle_info(void)
 typedef struct {const char *cmd,*reply;int rc;} identity_tx_t;
 static const identity_tx_t *identity_plan;
 static size_t identity_n,identity_at;
-static int identity_stop;
+static int identity_stop,identity_link_stop=-1;
 static int identity_tx(const char *cmd,char *reply,size_t cap,uint32_t timeout)
 {
     (void)timeout;
@@ -159,7 +159,8 @@ static int identity_tx(const char *cmd,char *reply,size_t cap,uint32_t timeout)
     if(step->reply)snprintf(reply,cap,"%s",step->reply);
     return step->rc;
 }
-static bool identity_active(void){return identity_stop<0||(int)identity_at<identity_stop;}
+static bool identity_same_link(void){return identity_link_stop<0||(int)identity_at<identity_link_stop;}
+static bool identity_active(void){return identity_same_link()&&(identity_stop<0||(int)identity_at<identity_stop);}
 #define ID_STEP(cmd,data) {"ATCRA7E8","OK",2},{cmd,data,1},{"ATCRA","OK",2}
 #define TEST_VIN "4902015756575A5A5A30305A3030303030303031"
 #define TEST_CAL "49040143414C5F544553545F41303030303031"
@@ -168,7 +169,7 @@ static void check_identity(const identity_tx_t *plan,size_t n,int stop,const cha
     elm_identity_result_t expected,elm_vehicle_identity_t *out)
 {
     identity_plan=plan;identity_n=n;identity_at=0;identity_stop=stop;
-    CHECK(elm_read_vehicle_identity(identity_tx,identity_active,"7E8",vin,100,out)==expected);
+    CHECK(elm_read_vehicle_identity(identity_tx,identity_active,identity_same_link,"7E8",vin,100,out)==expected);
     CHECK(identity_at==n);
 }
 #define PLAN(p) p,sizeof(p)/sizeof(p[0])
@@ -216,6 +217,14 @@ static void test_identity_scan(void)
     static const identity_tx_t drop[]={ID_STEP("0900","49000154000000"),ID_STEP("0902",TEST_VIN)};
     check_identity(PLAN(drop),6,"",ELM_IDENT_LINK_CHANGED,&out);
     CHECK(!out.vin_read&&!out.calid_count&&!out.cvn_count);
+    /* Drop after each phase of a four-query scan. The transaction plan
+       contains only commands that may reach the old connection. */
+    for(int phase=0;phase<=12;phase++){
+        identity_link_stop=phase;
+        check_identity(full,(size_t)phase,-1,"",ELM_IDENT_LINK_CHANGED,&out);
+        CHECK(out.cvn_count==0); /* final restore must also complete on old link */
+    }
+    identity_link_stop=-1;
 }
 #undef PLAN
 #undef ID_STEP
@@ -264,7 +273,7 @@ static void test_elm_reply(void)
 }
 
 static const char *filter_cmds[4], *filter_replies[4];
-static int filter_calls, filter_plan_n, filter_stop_at;
+static int filter_calls, filter_plan_n, filter_stop_at,filter_link_stop=-1;
 static int filter_tx(const char *cmd, char *reply, size_t cap, uint32_t timeout)
 {
     (void)timeout;
@@ -274,7 +283,8 @@ static int filter_tx(const char *cmd, char *reply, size_t cap, uint32_t timeout)
     snprintf(reply,cap,"%s",filter_replies[n]);
     return (int)strlen(reply);
 }
-static bool filter_active(void) { return filter_stop_at < 0 || filter_calls < filter_stop_at; }
+static bool filter_same_link(void) { return filter_link_stop<0||filter_calls<filter_link_stop; }
+static bool filter_active(void) { return filter_same_link()&&(filter_stop_at < 0 || filter_calls < filter_stop_at); }
 static void filter_plan(const char *set, const char *data, const char *restore, bool read, int stop_at)
 {
     filter_calls=0; filter_plan_n=read ? 3 : 2; filter_stop_at=stop_at;
@@ -286,29 +296,37 @@ static void test_elm_filter(void)
 {
     char reply[256]; int n;
     filter_plan("OK","614400","OK",true,-1);
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_OK);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_OK);
     CHECK(filter_calls==3 && n==6 && !strcmp(reply,"614400"));
     filter_plan("?",NULL,"OK",false,-1);
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_UNSUPPORTED);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_UNSUPPORTED);
     CHECK(filter_calls==2 && n==-1);
     filter_plan(NULL,NULL,NULL,false,-1);
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_REINIT);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_REINIT);
     CHECK(filter_calls==2 && n==-1);
     filter_plan("OK",NULL,"OK",true,-1);
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
     CHECK(filter_calls==3 && n==-1);
     filter_plan("OK","614400","?",true,-1);
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_REINIT);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_REINIT);
     CHECK(filter_calls==3);
     filter_plan("OK",NULL,"OK",false,1);
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
     CHECK(filter_calls==2 && n==-1);
     filter_plan("OK",NULL,"OK",false,0);
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
     CHECK(filter_calls==0);
     filter_plan("OK",NULL,"OK",false,-1);
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7EX","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7EX","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
     CHECK(filter_calls==0);
+    for(int phase=0;phase<=3;phase++){
+        filter_plan("OK","614400","OK",true,-1);
+        filter_link_stop=phase;
+        filter_plan_n=phase;
+        CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_LINK_CHANGED);
+        CHECK(filter_calls==phase&&n==-1);
+    }
+    filter_link_stop=-1;
 }
 
 static void test_crafter_profile(void)
@@ -553,7 +571,7 @@ static void test_crafter_engine_sim(void)
         engine_sim_reply(simulated,sizeof simulated,15,r,q,f,(j&1)!=0);
         filter_plan("OK",simulated,"OK",true,-1);
         filter_cmds[1]="210F";
-        CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
+        CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
         CHECK(filter_calls==3);
         CHECK(elm_reply_data(reply,"610F",26,body,sizeof body)==24);
         CHECK(custom_pid_decode(&pids[0],body,24,&fuel) && fabsf(fuel-f*0.01f)<=0.101f);
@@ -561,7 +579,7 @@ static void test_crafter_engine_sim(void)
         engine_sim_reply(simulated,sizeof simulated,1,r,q,f,(j&1)==0);
         filter_plan("OK",simulated,"OK",true,-1);
         filter_cmds[1]="2101";
-        CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2101",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
+        CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","2101",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
         CHECK(elm_reply_data(reply,"6101",26,body,sizeof body)==24);
         CHECK(custom_pid_decode(&pids[2],body,24,&request) && fabsf(request-q*0.01f)<=0.137f);
         /* These are display candidates, not an enabled injection fuel input. */
@@ -580,12 +598,12 @@ static void test_crafter_engine_sim(void)
     simulated[strlen(simulated)-1]=0;
     CHECK(elm_reply_data(simulated,"610F",26,body,sizeof body)<0);
     filter_plan("OK","7F2111","OK",true,-1); filter_cmds[1]="210F";
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
     CHECK(elm_reply_data(reply,"610F",26,body,sizeof body)<0);
     filter_plan("OK",NULL,"OK",true,-1); filter_cmds[1]="210F";
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_READ_FAILED);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_READ_FAILED);
     filter_plan("OK",simulated,"?",true,-1); filter_cmds[1]="210F";
-    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_REINIT);
+    CHECK(elm_filtered_read(filter_tx,filter_active,filter_same_link,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_REINIT);
 }
 
 static void test_crafter_engine_load_profile(void)
