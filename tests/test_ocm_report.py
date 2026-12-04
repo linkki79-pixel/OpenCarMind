@@ -1,11 +1,14 @@
 import csv
 import importlib.util
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0,str(ROOT / "tools"))
 spec = importlib.util.spec_from_file_location("ocm_report", ROOT / "tools" / "ocm_report.py")
 ocm_report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ocm_report)
@@ -65,6 +68,58 @@ class ReportTest(unittest.TestCase):
             text = page.read_text()
             self.assertNotIn("http://", text.replace("http://www.w3.org", ""), page.name)
             self.assertNotIn("https://", text, page.name)
+
+    def test_optional_shiftmatic_report(self):
+        # Actual production offline decoder; explicitly synthetic CAN fixture.
+        exe=Path(self.tmp.name)/"replay"
+        subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror","-I",str(ROOT/"main"),
+                        str(ROOT/"tools/crafter_can_replay.c"),str(ROOT/"main/crafter_can.c"),
+                        "-o",str(exe)],check=True)
+        frames=[(100.0,"218","2AF0324200000000"),
+                (100.01,"212","07D02AF00C8067D0"),
+                (100.02,"418","0000822032000000"),
+                (100.04,"218","2AF0334000000000"),
+                (100.05,"418","0000830033000000"),
+                (100.07,"418","0000FF00FF000000")]
+        raw="".join(f"({t:.6f}) can0 {cid}#{data}\n" for t,cid,data in frames)
+        replay=subprocess.run([str(exe),"can0"],input=raw,text=True,capture_output=True,check=True)
+        path=self.sessions/"s000001.shift.csv"
+        path.write_text(replay.stdout)
+        # Existing reports must remain unchanged unless opted in.
+        infos=ocm_report.build(self.sessions,self.out)
+        self.assertNotIn("shiftmatic",infos[0])
+        self.assertNotIn("Shiftmatic evidence",(self.out/"s000001.html").read_text())
+        infos=ocm_report.build(self.sessions,self.out,(.1,.2))
+        info=infos[0]["shiftmatic"]
+        self.assertEqual(info["status"],"candidate_only")
+        self.assertFalse(info["vehicle_validated"])
+        self.assertEqual(info["frame_counts"],{"218":2,"212":1,"418":3})
+        self.assertEqual(info["gear_code_change_count"],2)
+        self.assertEqual(info["gearbox_temperature_candidate"],
+                         {"source":"418","samples":2,"unavailable":1,"minimum_c":80,"maximum_c":81})
+        self.assertEqual(infos[1]["shiftmatic"]["status"],"missing")
+        page=(self.out/"s000001.html").read_text()
+        self.assertIn("clock is not aligned",page)
+        self.assertIn("Observed gear-code changes",page)
+        self.assertIn("<td>0.040</td>",page)
+        self.assertNotIn("100.040</td>",page)
+        self.assertNotIn("https://",page)
+        # A partial capture must not be presented as complete.
+        lines=replay.stdout.splitlines()
+        path.write_text("\n".join([lines[0],lines[1]])+"\n")
+        infos=ocm_report.build(self.sessions,self.out,(.1,.2))
+        self.assertEqual(infos[0]["shiftmatic"]["status"],"incomplete")
+        self.assertIn("Incomplete frame coverage",(self.out/"s000001.html").read_text())
+        # A malformed field must not preserve old/partial shift results.
+        path.write_text(replay.stdout.replace("2AF0324200000000","INVALID",1))
+        infos=ocm_report.build(self.sessions,self.out,(.1,.2))
+        self.assertEqual(infos[0]["shiftmatic"],{"status":"invalid","vehicle_validated":False})
+        page=(self.out/"s000001.html").read_text()
+        self.assertIn("Invalid replay; no results shown.",page)
+        self.assertNotIn("Observed gear-code changes",page)
+        self.assertIn("Speed",page)
+        with self.assertRaises(ValueError):
+            ocm_report.build(self.sessions,self.out,(float("nan"),.2))
 
     def test_session_without_model_file_says_so(self):
         ocm_report.build(self.sessions, self.out)

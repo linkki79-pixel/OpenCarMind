@@ -13,7 +13,9 @@ import argparse
 import csv
 import html
 import json
+import math
 import re
+import sys
 import statistics
 import time
 from pathlib import Path
@@ -112,16 +114,79 @@ def class_band(minutes, model_rows, first_uptime, width=900):
             f"font-weight=600>What the model saw</text>{rects}{legend}</svg>")
 
 
-def session_page(info, rows, model_rows):
+def shiftmatic_appendix(path, max_age, max_gap):
+    """Explicitly associated, separately timed offline replay; no live I/O."""
+    from crafter_shift_review import analyze, COLUMNS
+    from crafter_can_validate import read_rows as read_can_rows
+    if not path.is_file():
+        return {"status": "missing", "vehicle_validated": False}, ""
+    try:
+        r = analyze(read_can_rows(path, COLUMNS), max_age, max_gap)
+    except (OSError, ValueError, TypeError) as exc:
+        # Keep the ordinary report useful, but publish no partial results.
+        print(f"Shiftmatic appendix rejected: {exc}", file=sys.stderr)
+        return {"status": "invalid", "vehicle_validated": False}, \
+            "<h2>Shiftmatic evidence</h2><p>Invalid replay; no results shown.</p>"
+    counts = r["frame_counts"]
+    status = "candidate_only" if all(counts.get(c, 0) for c in ("212", "218", "418")) else "incomplete"
+    result = {"status": status, "vehicle_validated": False,
+              "max_age_s": max_age, "max_gap_s": max_gap,
+              "frame_counts": counts, "gear_pair_comparison": r["gear_pair_comparison"],
+              "gear_code_change_count": len(r["gear_code_changes"]),
+              "gearbox_temperature_candidate": r["gearbox_temperature_candidate"]}
+    def table(headers, rows):
+        def cell(x, tag):
+            return f"<{tag}>{html.escape(str(x))}</{tag}>"
+        return ("<table><tr>"+"".join(cell(x, "th") for x in headers)+"</tr>"+
+                "".join("<tr>"+"".join(cell(x, "td") for x in row)+"</tr>" for row in rows)+"</table>")
+    section = ("<h2>Shiftmatic evidence (offline)</h2>"
+               "<p>Experimental static candidates, not a verified gear indication. "
+               "The separate replay is associated by its filename only; its clock is not aligned "
+               "with the OBD session. No physical shift completion is inferred.</p>"
+               f"<p>Pairing limit: {max_age:g} s; gear-code continuity limit: {max_gap:g} s (analysis settings).</p>")
+    if status == "incomplete":
+        section += "<p>Incomplete frame coverage: one or more of 212, 218, 418 is missing.</p>"
+    section += table(("CAN source", "Frames"), ((c, counts.get(c, 0)) for c in ("212","218","418")))
+    section += "<h3>Gear candidates per source</h3>"
+    rows = []
+    for c in ("218","418"):
+        for gear in ("N","1","2","3","4","5","6","R","unmapped"):
+            actual=r["actual_gear_candidate_counts"][c].get(gear,0)
+            target=r["target_gear_candidate_counts"][c].get(gear,0)
+            if actual or target:rows.append((c,gear,actual,target))
+    section += table(("CAN", "Code label", "Actual frames", "Target frames"),rows)
+    section += "<h3>Paired gear observations</h3>"
+    section += table(("Comparison","Pairs"), sorted(r["gear_pair_comparison"].items()))
+    temp=r["gearbox_temperature_candidate"]
+    section += "<h3>Gearbox temperature candidate (418)</h3>"
+    section += table(("Samples","Unavailable","Min °C","Max °C"),
+                     [(temp["samples"],temp["unavailable"],temp["minimum_c"] if temp["minimum_c"] is not None else "--",
+                       temp["maximum_c"] if temp["maximum_c"] is not None else "--")])
+    section += "<h3>Observed gear-code changes</h3>"
+    # Bound report size; the full review tool retains the complete event list.
+    changes=r["gear_code_changes"]
+    section += f"<p>{len(changes)} observed changes; first 100 shown. Replay-relative time, not OBD time.</p>"
+    section += table(("Replay s","CAN","From","To","Shift bit"),[
+        (f"{e['time_s']-r['first_shift_frame_time_s']:.3f}",e["source"],
+         e["from_candidate"],e["to_candidate"],int(e["shift_bit_candidate"]))
+        for e in changes[:100]])
+    section += "<h3>Clutch and torque evidence</h3>"
+    section += table(("Raw clutch ECU state","Frames"), sorted(r["clutch_ecu_state_counts"].items()))
+    section += table(("Torque request state","Frames"), sorted(r["request_states"].items()))
+    section += table(("Temporally paired response bits","Observations"), sorted(r["response_bit_observations"].items()))
+    return result,section
+
+
+def session_page(info, rows, model_rows, appendix=""):
     uptime = column(rows, "uptime_ms")
     minutes = [(u - uptime[0]) / 60000 if u is not None else None for u in uptime]
     charts = "".join(line_chart(t, u, c, minutes, column(rows, name)) for t, name, u, c in CHARTS)
     band = class_band(info["minutes"], model_rows, uptime[0]) if model_rows else \
         "<p class=k>No model results file (.ml.csv) for this session.</p>"
     facts = "".join(f"<tr><td class=k>{html.escape(k.replace('_', ' '))}</td><td>{html.escape(str(v))}</td></tr>"
-                    for k, v in info.items() if k != "id")
+                    for k, v in info.items() if k not in ("id","shiftmatic"))
     body = (f"<h1>Session {info['id']}</h1><p><a href=index.html>All drives</a></p><table>{facts}</table>"
-            f"{charts}{band}")
+            f"{charts}{band}{appendix}")
     return PAGE.format(title=f"Session {info['id']}", body=body)
 
 
@@ -139,7 +204,9 @@ def find_sessions(source):
     return sorted(p for p in folder.glob("s[0-9]*.csv") if re.fullmatch(r"s\d+\.csv", p.name))
 
 
-def build(source, out):
+def build(source, out, shift_limits=None):
+    if shift_limits is not None and (len(shift_limits)!=2 or not all(math.isfinite(x) and x>0 for x in shift_limits)):
+        raise ValueError("Shiftmatic time limits must be finite and positive")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     infos = []
@@ -150,7 +217,10 @@ def build(source, out):
         model_path = path.with_name(path.stem + ".ml.csv")
         model_rows = read_rows(model_path) if model_path.exists() else []
         info = summarise(path.stem, rows, model_rows)
-        (out / f"{path.stem}.html").write_text(session_page(info, rows, model_rows))
+        appendix=""
+        if shift_limits is not None:
+            info["shiftmatic"],appendix=shiftmatic_appendix(path.with_name(path.stem+".shift.csv"),*shift_limits)
+        (out / f"{path.stem}.html").write_text(session_page(info, rows, model_rows, appendix))
         infos.append(info)
     if not infos:
         raise SystemExit(f"no sessions with data found under {source}")
@@ -168,10 +238,18 @@ def main():
     p.add_argument("source", help="the card's obd folder, its sessions folder, or a folder of sNNNNNN.csv files")
     p.add_argument("out", help="output folder, for example dashboard/site")
     p.add_argument("--watch", type=int, metavar="SECONDS", help="rebuild every SECONDS while the source exists")
+    p.add_argument("--shiftmatic-max-age-s", type=float, help="opt in to associated .shift.csv candidate evidence")
+    p.add_argument("--shiftmatic-max-gap-s", type=float, help="maximum gear-code continuity gap; both limits required")
     args = p.parse_args()
+    age,gap=args.shiftmatic_max_age_s,args.shiftmatic_max_gap_s
+    limits=None
+    if age is not None or gap is not None:
+        if age is None or gap is None or not all(math.isfinite(x) and x>0 for x in (age,gap)):
+            p.error("both Shiftmatic limits must be finite and positive")
+        limits=(age,gap)
     while True:
         if Path(args.source).exists():
-            infos = build(args.source, args.out)
+            infos = build(args.source, args.out, limits)
             print(f"{time.strftime('%H:%M:%S')}  {len(infos)} sessions, latest {infos[-1]['id']}", flush=True)
         elif not args.watch:
             raise SystemExit(f"{args.source} does not exist")

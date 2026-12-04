@@ -77,6 +77,11 @@ class ShiftReviewTest(unittest.TestCase):
         self.assertEqual(len(result["gear_code_changes"]),2)
         self.assertEqual(result["toggle_changes_within_gap"],2)
         self.assertFalse(result["vehicle_validated"])
+        self.assertEqual(result["actual_gear_candidate_counts"],
+                         {"218":{"2":1,"3":1,"unmapped":1,"4":1},"418":{"2":1,"3":1,"unmapped":1,"4":1}})
+        self.assertEqual(result["gearbox_temperature_candidate"],
+                         {"source":"418","samples":3,"unavailable":1,"minimum_c":80,"maximum_c":80})
+
         path=self.path/"shift.csv";path.write_text(text)
         p=subprocess.run([sys.executable,str(ROOT/"tools/crafter_shift_review.py"),str(path),
                           "--max-age-s","0.1","--max-gap-s","0.15"],capture_output=True,text=True,check=True)

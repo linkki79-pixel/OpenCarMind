@@ -39,6 +39,11 @@ def analyze(rows,max_age,max_gap):
     agreement=collections.Counter()
     ack=collections.Counter()
     changes=[]
+    gear_counts={"218":collections.Counter(),"418":collections.Counter()}
+    target_counts={"218":collections.Counter(),"418":collections.Counter()}
+    temp_count=temp_missing=0
+    temp_min=temp_max=None
+    first_time=None
     last_gear={}
     pending={}
     last_request=None
@@ -57,6 +62,7 @@ def analyze(rows,max_age,max_gap):
             raise ValueError(f"{where}: expected classic eight-byte data")
         b=bytes.fromhex(row["data_hex"])
         counts[cid]+=1
+        if first_time is None:first_time=t
         if cid=="212":
             a=parse_uint(row["egs_ack_bit"],1,where)
             e=parse_uint(row["egs_enable_bit"],1,where)
@@ -74,6 +80,17 @@ def analyze(rows,max_age,max_gap):
         gear_byte=b[2] if cid=="218" else b[4]
         if (target,actual)!=(gear_byte>>4,gear_byte&15) or shift!=bool(b[3]&(2 if cid=="218" else 0x20)):
             raise ValueError(f"{where}: inconsistent gear/shift fields")
+        gear_counts[cid][GEARS.get(actual,"unmapped")]+=1
+        target_counts[cid][GEARS.get(target,"unmapped")]+=1
+        if cid=="418":
+            # Use the raw byte, not a possibly altered derived CSV field.
+            # FF is unavailable; this is a comparative scale candidate.
+            if b[2]==255:temp_missing+=1
+            else:
+                value=b[2]-50
+                temp_count+=1
+                temp_min=value if temp_min is None else min(temp_min,value)
+                temp_max=value if temp_max is None else max(temp_max,value)
         if cid=="218":
             state=row["egs_request_state"]
             parity=parse_uint(row["egs_parity_ok"],1,where)
@@ -127,6 +144,11 @@ def analyze(rows,max_age,max_gap):
             "vehicle_validated":False,"frame_counts":dict(counts),
             "request_states":dict(req),"clutch_ecu_state_counts":dict(clutch),
             "gear_pair_comparison":dict(agreement),"response_bit_observations":dict(ack),
+            "actual_gear_candidate_counts":{k:dict(v) for k,v in gear_counts.items()},
+            "target_gear_candidate_counts":{k:dict(v) for k,v in target_counts.items()},
+            "gearbox_temperature_candidate":{"source":"418","samples":temp_count,"unavailable":temp_missing,
+                                             "minimum_c":temp_min,"maximum_c":temp_max},
+            "first_shift_frame_time_s":first_time,
             "toggle_changes_within_gap":toggle_changes,"toggle_gap_count":toggle_gaps,
             "gear_code_changes":changes,"max_age_s":max_age,"max_gap_s":max_gap}
 

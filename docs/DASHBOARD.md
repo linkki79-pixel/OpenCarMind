@@ -45,6 +45,18 @@ If you only want the reports, skip Docker. Open `dashboard/site/index.html` in a
 
 For each session: start time (or "clock not set" when the board never reached Wi-Fi), rows, minutes, median seconds between rows, maximum speed, an estimated distance (speed integrated over the row gaps), and, when the session has a `.ml.csv` file, the share of time in each manoeuvre class and the mean of the three estimates. Distance is an estimate from the OBD speed signal and is not an odometer reading.
 
+## Optional Shiftmatic evidence
+
+The original report can include a separate offline CAN replay for a Crafter BA/5176 research drive. This is opt-in and does not change standard reports. Follow the [passive replay documentation](CRAFTER_CAN.md#replay-a-passive-capture). Only use a replay generated successfully (exit 0) by the existing offline decoder, from a closed capture whose vehicle and bus have been identified independently.
+
+Copy that decoded CSV beside its associated drive as, for example, `s000001.shift.csv`. The user is responsible for matching the drive; the filename is only an association, not proof of vehicle identity or synchronized time. Both analysis limits must be set explicitly:
+
+~~~sh
+python3 tools/ocm_report.py /path/to/obd dashboard/site --shiftmatic-max-age-s 0.1 --shiftmatic-max-gap-s 0.2
+~~~
+
+The example limits are analysis settings, not measured factory timing requirements. The report uses the same raw-frame consistency checks as the Shiftmatic review tool. It lists frame coverage, actual and target gear-code counts per source, paired-source agreement, temperature candidates, clutch states, torque request/response evidence, and up to the first 100 observed gear-code changes on the replay's own relative clock. Missing frames are marked incomplete, malformed replay data is rejected without partial results, and ordinary OBD charts remain available. No real shift completion, accepted torque command or verified live gear is inferred. The `summary.json` latest session includes the optional appendix status and counts. Keep captures local; no new CAN transport or vehicle request is introduced.
+
 ## Status
 
 Checked: `ocm_report.py` on the two replay sessions in `samples/replay` (it runs, the reports render, and no report contains an external address), and the YAML of `docker-compose.yml` and `conf.yml` parses. The widget names and options come from the Dashy documentation. Not checked: the containers themselves. Docker was not available where this was written, so Dashy has not been started with this configuration. The model band was tested on a fixture `.ml.csv` that uses the firmware's column names, not on a file recorded by a board.
