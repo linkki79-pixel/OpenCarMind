@@ -25,6 +25,25 @@ typedef enum {
 elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void),
                                       const char *header, const char *query,
                                       char *reply, size_t cap, uint32_t timeout_ms, int *received);
+/* Bounded, read-only Mode 09 capability/identity acquisition. Never invent
+ * a missing CVN; only COMPLETE may be used for a strict storage key.
+ * The caller must reset the adapter on FILTER_REINIT. */
+typedef enum {
+    ELM_IDENT_NOT_ATTEMPTED=0, ELM_IDENT_COMPLETE, ELM_IDENT_LINK_CHANGED,
+    ELM_IDENT_FILTER_UNSUPPORTED, ELM_IDENT_FILTER_REINIT, ELM_IDENT_BITMAP_INVALID,
+    ELM_IDENT_VIN_UNSUPPORTED, ELM_IDENT_CALID_UNSUPPORTED, ELM_IDENT_CVN_UNSUPPORTED,
+    ELM_IDENT_VIN_UNAVAILABLE, ELM_IDENT_VIN_CONFLICT, ELM_IDENT_CALID_UNAVAILABLE,
+    ELM_IDENT_CVN_UNAVAILABLE, ELM_IDENT_COUNT_MISMATCH
+} elm_identity_result_t;
+typedef struct {
+    bool bitmap_known, vin_read;
+    uint8_t bitmap[4], vin[17], calids[64], cvns[16];
+    uint8_t calid_count, cvn_count;
+} elm_vehicle_identity_t;
+elm_identity_result_t elm_read_vehicle_identity(elm_reply_tx_t tx,bool (*active)(void),
+    const char *rx,const char *broadcast_vin,uint32_t timeout_ms,elm_vehicle_identity_t *out);
+const char *elm_identity_result_name(elm_identity_result_t result);
+
 /* A C1 capture row in the existing raw CSV. Bounded normalized adapter text,
  * encoded as hex; the requested filter is NOT an observed CAN sender ID. */
 #define ELM_CAPTURE_LINE_MAX 640

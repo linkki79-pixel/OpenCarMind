@@ -149,6 +149,10 @@ static uint32_t s_diesel_generation,s_diesel_loaded_labels,s_diesel_saved_labels
 static unsigned s_diesel_loaded_cells;
 static rev_diesel_store_result_t s_diesel_load_result;
 static uint32_t s_diesel_identity_epoch;
+static elm_identity_result_t s_diesel_id_result;
+static bool s_diesel_id_bitmap_known;
+static uint8_t s_diesel_id_bitmap[4],s_diesel_id_calids,s_diesel_id_cvns;
+static bool s_diesel_id_vin_read;
 
 static uint64_t s_cycle_fields[2];
 static diesel_cycle_t s_diesel_cycle;
@@ -739,22 +743,18 @@ static void pick_engine_ecu(void)
 /* Mode-09 identity is read only after the physical engine is selected.
  * Filter restoration is mandatory, including a failed identity read.
  * No guessed CALID/CVN and no security/session requests. */
-static int diesel_identity_info(uint8_t pid,size_t item_size,unsigned max_items,
-                                const char *rx,uint8_t *out,size_t cap)
+static bool diesel_identity_active(void)
 {
-    char cmd[8],resp[256]="";
-    snprintf(cmd,sizeof cmd,"09%02X",pid);
-    int rc=-1;
-    elm_filter_result_t f=elm_filtered_read(elm_transact,custom_read_active,rx,cmd,
-                                           resp,sizeof resp,CONFIG_OBD_ELM_TIMEOUT_MS,&rc);
-    if(f==ELM_FILTER_REINIT)s_adapter_reinit=true;
-    if(f!=ELM_FILTER_OK||s_diesel_identity_epoch!=s_link_epoch||!custom_read_active())return -1;
-    return elm_vehicle_info(resp,pid,item_size,out,cap,max_items);
+    return custom_read_active()&&s_diesel_identity_epoch==s_link_epoch;
 }
 
 static void diesel_identify_storage(const char *protocol,const char *broadcast_vin)
 {
     s_diesel_key_ok=false;
+    s_diesel_id_result=ELM_IDENT_NOT_ATTEMPTED;
+    s_diesel_id_bitmap_known=s_diesel_id_vin_read=false;
+    s_diesel_id_calids=s_diesel_id_cvns=0;
+    memset(s_diesel_id_bitmap,0,sizeof s_diesel_id_bitmap);
     memset(&s_diesel_key,0,sizeof s_diesel_key);
     if(!rev_diesel_identity_active(&s_fuel_identity)||!s_diesel_pair_allowed||
        !ml_rev_active()||sched_safe_mode()||!sdlog_ok()||!custom_read_active())return;
@@ -772,20 +772,25 @@ static void diesel_identify_storage(const char *protocol,const char *broadcast_v
     char rx[4]="7E8";
     unsigned hex=8u+(unsigned)(s_poll_header[2]-'0');
     rx[2]="0123456789ABCDEF"[hex];
-    uint8_t vin[17],calids[16*REV_DIESEL_ID_ITEMS],cvns[4*REV_DIESEL_ID_ITEMS];
+    elm_vehicle_identity_t id;
     s_diesel_identity_epoch=s_link_epoch;
     set_header(s_poll_header);
     if(strcmp(s_cur_header,s_poll_header))return;
-    if(diesel_identity_info(2,17,1,rx,vin,sizeof vin)!=1)return;
-    /* A conflicting broadcast identification is not silently reconciled. */
-    if(broadcast_vin[0]&&(strlen(broadcast_vin)!=17||memcmp(vin,broadcast_vin,17)))return;
-    int count=diesel_identity_info(4,16,REV_DIESEL_ID_ITEMS,rx,calids,sizeof calids);
-    if(count<=0)return;
-    int n=diesel_identity_info(6,4,REV_DIESEL_ID_ITEMS,rx,cvns,sizeof cvns);
-    if(n!=count)return;
-    s_diesel_key_ok=rev_diesel_store_key_make(&s_diesel_key,vin,calids,cvns,(unsigned)count,
+    s_diesel_id_result=elm_read_vehicle_identity(elm_transact,diesel_identity_active,
+        rx,broadcast_vin,CONFIG_OBD_ELM_TIMEOUT_MS,&id);
+    s_diesel_id_bitmap_known=id.bitmap_known;s_diesel_id_vin_read=id.vin_read;
+    memcpy(s_diesel_id_bitmap,id.bitmap,4);
+    s_diesel_id_calids=id.calid_count;s_diesel_id_cvns=id.cvn_count;
+    if(s_diesel_id_result==ELM_IDENT_FILTER_REINIT)s_adapter_reinit=true;
+    if(s_diesel_id_result!=ELM_IDENT_COMPLETE||!diesel_identity_active()){
+        if(s_diesel_id_result==ELM_IDENT_CVN_UNSUPPORTED)
+            sys_event(EV_INFO,"Diesel memory: CVN not advertised; session only");
+        return;
+    }
+    s_diesel_key_ok=rev_diesel_store_key_make(&s_diesel_key,id.vin,id.calids,id.cvns,id.calid_count,
         pn,s_poll_header,s_fuel_identity.reported,source,s_supported,proxy,request);
     if(s_diesel_key_ok)sys_event(EV_INFO,"Diesel memory: ECU identity acquired");
+
 }
 
 static bool elm_initialise(void)
@@ -1036,8 +1041,17 @@ static void diesel_store_checkpoint(uint32_t now,bool ending)
 static void diesel_summary(void)
 {
     if(!rev_diesel_identity_suppressed(&s_fuel_identity))return;
+    char identity[256],bitmap[12]="";
+    if(s_diesel_id_bitmap_known)snprintf(bitmap,sizeof bitmap,"%02X%02X%02X%02X",
+        s_diesel_id_bitmap[0],s_diesel_id_bitmap[1],s_diesel_id_bitmap[2],s_diesel_id_bitmap[3]);
+    snprintf(identity,sizeof identity,"{\"result\":\"%s\",\"bitmap\":\"%s\",\"vin_read\":%s,"
+        "\"calid_count\":%u,\"cvn_count\":%u,\"key_accepted\":%s}",
+        elm_identity_result_name(s_diesel_id_result),bitmap,s_diesel_id_vin_read?"true":"false",
+        s_diesel_id_calids,s_diesel_id_cvns,s_diesel_key_ok?"true":"false");
+    sdlog_meta_set_json("diesel_identity",identity);
     char json[640];
-    const char *memory=!s_diesel_key_ok?"identity_unavailable":
+    const char *memory=!s_diesel_key_ok?
+        (s_diesel_id_result==ELM_IDENT_CVN_UNSUPPORTED?"cvn_not_supported":"identity_unavailable"):
         s_diesel_load_result==REV_DIESEL_STORE_BLOCKED?"blocked":
         s_diesel_load_result==REV_DIESEL_STORE_IO?"io_unavailable":
         !s_diesel_store_enabled?"session_only":"vehicle_bound";

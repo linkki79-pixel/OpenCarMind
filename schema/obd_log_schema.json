@@ -737,6 +737,7 @@
           "diesel_role": "optional diesel identity, fuel_proxy or injection_request role"
         }
       ],
+      "diesel_identity": "optional Mode 09 acquisition result, supported bitmap (empty if unknown), VIN-read flag, CALID/CVN counts and strict key acceptance; no extra raw identity strings",
       "diesel_learning": "optional diesel model summary, source provenance, acceptance/rejection counts, memory mode, generation, restored/saved labels and save failure; not physical validation",
       "custom_capture_format": "optional C1",
       "custom_capture_limit_bytes": "optional per-session capture byte limit",

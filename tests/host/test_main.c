@@ -144,6 +144,85 @@ static void test_vehicle_info(void)
     CHECK(elm_vehicle_info(vin,2,17,out,sizeof out,2)<0);
 }
 
+/* Simulated Mode 09 adapter, including filter setup/restoration on
+   every request. Assert the exact queries: an unsupported CVN is never sent. */
+typedef struct {const char *cmd,*reply;int rc;} identity_tx_t;
+static const identity_tx_t *identity_plan;
+static size_t identity_n,identity_at;
+static int identity_stop;
+static int identity_tx(const char *cmd,char *reply,size_t cap,uint32_t timeout)
+{
+    (void)timeout;
+    if(identity_at>=identity_n){CHECK(false);return -1;}
+    const identity_tx_t *step=&identity_plan[identity_at++];
+    if(strcmp(cmd,step->cmd)){CHECK(false);return -1;}
+    if(step->reply)snprintf(reply,cap,"%s",step->reply);
+    return step->rc;
+}
+static bool identity_active(void){return identity_stop<0||(int)identity_at<identity_stop;}
+#define ID_STEP(cmd,data) {"ATCRA7E8","OK",2},{cmd,data,1},{"ATCRA","OK",2}
+#define TEST_VIN "4902015756575A5A5A30305A3030303030303031"
+#define TEST_CAL "49040143414C5F544553545F41303030303031"
+#define TEST_CVN "49060112345678"
+static void check_identity(const identity_tx_t *plan,size_t n,int stop,const char *vin,
+    elm_identity_result_t expected,elm_vehicle_identity_t *out)
+{
+    identity_plan=plan;identity_n=n;identity_at=0;identity_stop=stop;
+    CHECK(elm_read_vehicle_identity(identity_tx,identity_active,"7E8",vin,100,out)==expected);
+    CHECK(identity_at==n);
+}
+#define PLAN(p) p,sizeof(p)/sizeof(p[0])
+static void test_identity_scan(void)
+{
+    elm_vehicle_identity_t out;
+    static const identity_tx_t ba[]={ID_STEP("0900","49000150000000"),
+        ID_STEP("0902",TEST_VIN),ID_STEP("0904",TEST_CAL)};
+    check_identity(PLAN(ba),-1,"",ELM_IDENT_CVN_UNSUPPORTED,&out);
+    CHECK(out.bitmap_known&&out.bitmap[0]==0x50&&out.vin_read&&out.calid_count==1&&!out.cvn_count);
+    CHECK(!strcmp(elm_identity_result_name(ELM_IDENT_CVN_UNSUPPORTED),"cvn_not_supported"));
+    static const identity_tx_t full[]={ID_STEP("0900","49000154000000"),
+        ID_STEP("0902",TEST_VIN),ID_STEP("0904",TEST_CAL),ID_STEP("0906",TEST_CVN)};
+    check_identity(PLAN(full),-1,"WVWZZZ00Z00000001",ELM_IDENT_COMPLETE,&out);
+    CHECK(out.bitmap_known&&out.vin_read&&out.calid_count==1&&out.cvn_count==1);
+    CHECK(!memcmp(out.cvns,"\x12\x34\x56\x78",4));
+    static const identity_tx_t no_bitmap[]={ID_STEP("0900","NO DATA"),
+        ID_STEP("0902",TEST_VIN),ID_STEP("0904",TEST_CAL),ID_STEP("0906",TEST_CVN)};
+    check_identity(PLAN(no_bitmap),-1,"",ELM_IDENT_COMPLETE,&out);
+    CHECK(!out.bitmap_known&&out.cvn_count==1);
+    static const identity_tx_t missing_vin[]={ID_STEP("0900","49000114000000")};
+    check_identity(PLAN(missing_vin),-1,"",ELM_IDENT_VIN_UNSUPPORTED,&out);
+    static const identity_tx_t missing_cal[]={ID_STEP("0900","49000144000000")};
+    check_identity(PLAN(missing_cal),-1,"",ELM_IDENT_CALID_UNSUPPORTED,&out);
+    static const identity_tx_t bad_mask[]={ID_STEP("0900","49000254000000")};
+    check_identity(PLAN(bad_mask),-1,"",ELM_IDENT_BITMAP_INVALID,&out);
+    static const identity_tx_t multiple[]={ID_STEP("0900","49000154000000\n49000150000000")};
+    check_identity(PLAN(multiple),-1,"",ELM_IDENT_BITMAP_INVALID,&out);
+    static const identity_tx_t no_prompt[]={{"ATCRA7E8","OK",2},{"0900","NO DATA",-1},{"ATCRA","OK",2}};
+    check_identity(PLAN(no_prompt),-1,"",ELM_IDENT_BITMAP_INVALID,&out);
+    static const identity_tx_t conflict[]={ID_STEP("0900","49000154000000"),ID_STEP("0902",TEST_VIN)};
+    check_identity(PLAN(conflict),-1,"WVWZZZ00Z00000002",ELM_IDENT_VIN_CONFLICT,&out);
+    static const identity_tx_t no_vin[]={ID_STEP("0900","49000154000000"),ID_STEP("0902","NO DATA")};
+    check_identity(PLAN(no_vin),-1,"",ELM_IDENT_VIN_UNAVAILABLE,&out);
+    static const identity_tx_t no_cal[]={ID_STEP("0900","49000154000000"),ID_STEP("0902",TEST_VIN),ID_STEP("0904","490401FF")};
+    check_identity(PLAN(no_cal),-1,"",ELM_IDENT_CALID_UNAVAILABLE,&out);
+    static const identity_tx_t no_cvn[]={ID_STEP("0900","49000154000000"),ID_STEP("0902",TEST_VIN),ID_STEP("0904",TEST_CAL),ID_STEP("0906","NO DATA")};
+    check_identity(PLAN(no_cvn),-1,"",ELM_IDENT_CVN_UNAVAILABLE,&out);
+    static const identity_tx_t mismatched[]={ID_STEP("0900","49000154000000"),ID_STEP("0902",TEST_VIN),ID_STEP("0904",TEST_CAL),ID_STEP("0906","490602123456789ABCDEF0")};
+    check_identity(PLAN(mismatched),-1,"",ELM_IDENT_COUNT_MISMATCH,&out);
+    static const identity_tx_t unsupported[]={{"ATCRA7E8","?",1},{"ATCRA","OK",2}};
+    check_identity(PLAN(unsupported),-1,"",ELM_IDENT_FILTER_UNSUPPORTED,&out);
+    static const identity_tx_t restore_failed[]={{"ATCRA7E8","OK",2},{"0900","49000150000000",1},{"ATCRA","?",1}};
+    check_identity(PLAN(restore_failed),-1,"",ELM_IDENT_FILTER_REINIT,&out);
+    static const identity_tx_t drop[]={ID_STEP("0900","49000154000000"),ID_STEP("0902",TEST_VIN)};
+    check_identity(PLAN(drop),6,"",ELM_IDENT_LINK_CHANGED,&out);
+    CHECK(!out.vin_read&&!out.calid_count&&!out.cvn_count);
+}
+#undef PLAN
+#undef ID_STEP
+#undef TEST_VIN
+#undef TEST_CAL
+#undef TEST_CVN
+
 static void test_elm_reply(void)
 {
     uint8_t bytes[64], old[64];
@@ -1241,6 +1320,7 @@ int main(void)
     test_custom_csv();
     test_elm_reply();
     test_vehicle_info();
+    test_identity_scan();
     test_elm_filter();
     test_crafter_profile();
     test_crafter_regen_profile();
