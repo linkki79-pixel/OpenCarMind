@@ -277,6 +277,42 @@ static void test_crafter_profile(void)
     unlink(path);
 }
 
+static void test_crafter_regen_profile(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n = custom_pids_load("../../examples/crafter-ba5176.regen.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n == 8);
+    if (n != 8) return;
+    unsigned queries = 0;
+    for (size_t j=0;j<n;j++) {
+        uint8_t mask=custom_pid_query_mask(pids,n,j);
+        if (!(mask & ((1u<<j)-1))) queries++;
+        CHECK(mask == (j<2?0x03:j<4?0x0C:j==4?0x10:0xE0));
+        CHECK(pids[j].reply_bytes==26 && !pids[j].diesel_cylinders);
+        CHECK(!strcmp(pids[j].header,"7E0") && !strcmp(pids[j].reply_header,"7E8"));
+        CHECK(custom_pid_pattern_valid(pids[j].reply_pattern,24));
+    }
+    CHECK(queries==4);
+    uint8_t body[24];
+    float low,shifted;
+    const char *response="614510FF8010FF3410FF0210FF01250000250000250000250000";
+    CHECK(elm_reply_data(response,"6145",26,body,sizeof body)==24);
+    CHECK(custom_pid_decode(&pids[0],body,24,&low) && low==1);
+    CHECK(custom_pid_decode(&pids[1],body,24,&shifted) && shifted==2);
+    /* All possible bytes are valid bit masks, including FF. Never call
+       numerical saturation on a bitfield. Both masks are independent. */
+    for (unsigned v=0;v<256;v++) {
+        body[11]=(uint8_t)v;
+        body[8]=(uint8_t)(255-v);
+        CHECK(custom_pid_decode(&pids[0],body,24,&low) && low==(v&3));
+        CHECK(custom_pid_decode(&pids[1],body,24,&shifted) && shifted==((255-v)&3));
+    }
+    body[6]=0x25; /* cannot treat unavailable or changed format as zero */
+    CHECK(!custom_pid_decode(&pids[0],body,24,&low));
+    CHECK(!custom_pid_decode(&pids[1],body,24,&shifted));
+    CHECK(!custom_pid_decode(&pids[0],body,23,&low));
+}
+
 static void test_dtc_decode(void)
 {
     const uint8_t raw[] = {0x03, 0x00, 0x01, 0x71, 0x42, 0x02, 0xC1, 0x23, 0x00, 0x00};
@@ -851,6 +887,7 @@ int main(void)
     test_elm_reply();
     test_elm_filter();
     test_crafter_profile();
+    test_crafter_regen_profile();
     test_dtc_decode();
     test_fault_engine();
     test_ecu_select();

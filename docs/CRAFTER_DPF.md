@@ -8,6 +8,7 @@ This is static evidence, not a recorded vehicle response. The original BA/5176 s
 | --- | --- | --- |
 | 67 | 21 43 | 61 43 |
 | 68 | 21 44 | 61 44 |
+| 69 | 21 45 | 61 45 |
 | 70 | 21 46 | 61 46 |
 | 73 | 21 49 | 61 49 |
 | 75 | 21 4B | 61 4B |
@@ -21,6 +22,8 @@ These are application messages, not CAN frames. Do not use the separately identi
 | 68 | 1 | Maximum soot-load ratio | 17 65 | 100/255 percentage points |
 | 68 | 2 | Ash mass | 08 0A | 1 g |
 | 68 | 3 | Learned ash-load ratio | 17 65 | 100/255 percentage points |
+| 69 | 1–4 | EGT control-state word (big-endian bytes) | 10 FF | Raw bytes |
+| 70 | 1 | EGT control-state low byte | 10 FF | Raw byte |
 | 70 | 2 | Cumulative regeneration maximum-timer variable | 3E C3 | 50 s |
 | 70 | 3 | Regeneration lock counter | 30 00 | Raw byte |
 | 70 | 4 | Counter-reset status | 30 00 | Raw byte |
@@ -30,7 +33,21 @@ These are application messages, not CAN frames. Do not use the separately identi
 | 73 | 4 | Maximum soot-load ratio | 17 65 | 100/255 percentage points |
 | 75 | 3 | Maximum soot-load ratio | 17 65 | 100/255 percentage points |
 
-The maximum soot-load ratio is not a soot mass in grams. The distance and time candidates are coarse counters. In particular, they are not enough to determine the exact end time of a regeneration. Neither these values nor a DPF warning flag establish whether active regeneration is happening. The fuel-volume accumulator is integrated from an ECU fuel-consumption variable and reset by a DPF counter-reset condition. It is not a measurement of additional fuel caused by regeneration, and the precise reset event has not yet been established. The cumulative timer is not necessarily the duration of a current or completed regeneration. Raw status/counter bytes have no inferred flag semantics.
+The maximum soot-load ratio is not a soot mass in grams. The distance and time candidates are coarse counters. In particular, they are not enough to determine the exact end time of a regeneration. Neither these values nor a DPF warning flag establish whether active regeneration is happening. The fuel-volume accumulator is integrated from an ECU fuel-consumption variable and reset by a DPF counter-reset condition. It is not a measurement of additional fuel caused by regeneration, and the precise reset event has not yet been established. The cumulative timer is not necessarily the duration of a current or completed regeneration. The lock-counter and reset-status bytes have no inferred flag semantics.
+
+## Regeneration control status
+
+The statically verified BA/5176 group 69 returns the four bytes of the EGT_st control word, from most significant to least significant, each with format 10 FF. Group 70 cell 1 repeats the least significant byte. The descriptor conversion uses a zero multiplier to select a right shift followed by an 8-bit mask, not a physical scaling or saturation.
+
+The DPF request-generation code has a monitored mask 0x03 on both calibration pages. It shifts stage bits left by eight under a specific interlock condition. The EGT control word is a selected, state-machine-mediated output of that request path, so it need not track the unprocessed request without delay. [Ross-Tech's general PD/PPD-TDI documentation](https://wiki.ross-tech.com/wiki/index.php/Diesel_Particle_Filter_Emergency_Regeneration) independently describes group 70.1 bits 0 and 1 as normal and forced regeneration indications on related engines. That is a cross-reference, not on-car confirmation of BA/5176 subtype labels.
+
+The offline decoder exposes the raw word (when all four bytes are available), low-byte mask 0x03, shifted-byte mask 0x03, and remaining low bits separately. A mask of 0 means neither of those two bits is set; it does not prove that no heating stage or soot oxidation is occurring. A shifted bit is a candidate indication of an interlocked request, not a definitive pause state. Other flag meanings, physical regeneration status and actual vehicle behavior remain unverified. Accordingly the decoder leaves regeneration_active unknown. These bits must not be used to command an ECU or automatically start a regeneration.
+
+~~~sh
+python3 tools/crafter_dpf_group.py 69 "6145 10FF80 10FF00 10FF02 10FF01 250000 250000 250000 250000" --response
+~~~
+
+This synthetic response has control word 80000201, low thermal mask 1 and shifted thermal mask 2. It is not a recorded vehicle state.
 
 ## Decode a full application-layer response
 
@@ -63,3 +80,9 @@ The repository includes [an experimental BA/5176 profile](../examples/crafter-ba
 The values are explicitly coarse candidate estimates, not exact measurements. Positive pressure uses the nominal 2.5 hPa scale; the other estimates use bin centres (approximately half a quantization step uncertainty, plus unverified physical scaling). Even zero-coded counters may display a nonzero midpoint. The pressure fields reject both clipped endpoints; other displayed fields reject the upper clipped endpoint. The offline decoder gives candidate intervals rather than a scalar estimate. The profile does not use a raw DPF flag as active regeneration, start diagnostic sessions, request regeneration, or use these fields as diesel injection/fuel-model learning labels.
 
 Receive-filter setup/restore failures invalidate affected values. The test harness checks the full three-command sequence, unavailable adapters, timeouts, user stop, failed restoration, malformed payloads and shared-group decode. A real adapter/vehicle test is still required; an acknowledged filter does not prove sender identity. Use the already supported auto-detected CAN protocol rather than forcing an assumed bitrate or opening a guessed diagnostic session.
+
+## Alternative regeneration-focused profile
+
+The separate [regeneration-focused BA/5176 example](../examples/crafter-ba5176.regen.custom_pids.example.csv) keeps the original eight-slot limit. It replaces the learned ash-load ratio and pressure-offset display slots with two raw control masks, Therm ctl bits and Therm shft bits, derived from the same group 69 reply. Each mask is 0–3 (bit 0, bit 1, or both). The four distinct read-only queries are groups 69, 68, 67 and 73. The earlier three-query profile is unchanged. Choose one only after confirming the ECU and validating the real adapter and measurements. Both remain disabled by default.
+
+No firmware code change is necessary: the existing guarded custom-PID reader and formula evaluator handle the two masks. All 256 possible status-byte values are tested, including FF as a valid bitfield, not a saturation indicator. Incorrect or incomplete signatures invalidate the readings. Neither profile is a regeneration controller, and the alternative does not establish a definitive burning/not-burning state. Live acceptance must compare group 69, group 70 and independently identified natural regeneration events; do not trigger a regeneration for this test.

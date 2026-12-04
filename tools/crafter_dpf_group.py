@@ -32,9 +32,13 @@ REGEN_TIMER = Field("regen_max_timer_sum", 0x3E, 195, 2, 0, Fraction(1, 100), "s
 REGEN_LOCK_COUNT = Field("regen_lock_counter", 0x30, 0, 0, 0, Fraction(1), "", raw_only=True)
 COUNTER_RESET = Field("counter_reset_status", 0x30, 0, 10000, 0, Fraction(1), "", raw_only=True)
 
+EGT_BYTES = tuple(Field(f"egt_status_byte_{shift}", 0x10, 255, 0, shift,
+                        Fraction(1), "", raw_only=True) for shift in (24,16,8,0))
+
 GROUPS = {67: {3: PRESSURE, 4: PRESSURE_OFFSET},
           68: {1: SOOT, 2: ASH, 3: ASH_LEARNED},
-          70: {2: REGEN_TIMER, 3: REGEN_LOCK_COUNT, 4: COUNTER_RESET},
+          69: dict(enumerate(EGT_BYTES,1)),
+          70: {1: EGT_BYTES[3], 2: REGEN_TIMER, 3: REGEN_LOCK_COUNT, 4: COUNTER_RESET},
           73: {1: FUEL_ACCUMULATOR, 2: DISTANCE, 3: TIME, 4: SOOT},
           75: {3: SOOT}}
 
@@ -45,6 +49,7 @@ REPLY_LAYOUT = {
     67: ((0x05, 0x3C), (0x05, 0x3C), (0x71, 0xFF), (0x71, 0xFF),
          (0x01, 0x69), (0x27, 0x46), (0x07, 0x64), (0x05, 0x09)),
     68: ((0x17, 0x65), (0x08, 0x0A), (0x17, 0x65), None, None, None, None, None),
+    69: ((0x10, 0xFF),)*4 + (None,)*4,
     70: ((0x10, 0xFF), (0x3E, 0xC3), (0x30, 0x00), (0x30, 0x00), None, None, None, None),
     73: ((0x13, 0x1B), (0x5C, 0x0A), (0x08, 0x78), (0x17, 0x65), None, None, None, None),
     75: ((0x05, 0x3C), (0x05, 0x3C), (0x17, 0x65), (0x05, 0x3C), None, None, None, None),
@@ -148,11 +153,30 @@ def decode_group(group, payload):
                             lower_clipped=code == 0, upper_clipped=code == 255,
                             nominal_step=float(Fraction(10000, f.multiplier) * f.scale))
         cells.append(cell)
-    return {"group": group, "ecu": "074906032BA/5176", "vehicle_validated": False,
-            "external_did_verified": False,  # not a service-22 DID
-            "local_identifier_statically_verified": True,
-            "full_response_layout_matched": False,
-            "regeneration_active": None, "cells": cells}
+    result = {"group": group, "ecu": "074906032BA/5176", "vehicle_validated": False,
+              "external_did_verified": False,  # not a service-22 DID
+              "local_identifier_statically_verified": True,
+              "full_response_layout_matched": False,
+              "regeneration_active": None, "cells": cells}
+    if group in (69,70):
+        # The 32-bit EGT_st word is sliced big-endian by the ECU. The
+        # low two bits relate to thermal regeneration control, not
+        # measured soot oxidation. Shifted bits are retained separately.
+        low = cells[3 if group == 69 else 0].get("code")
+        shifted = cells[2].get("code") if group == 69 else None
+        word = None
+        if group == 69 and all("code" in c for c in cells[:4]):
+            word = int.from_bytes(bytes(c["code"] for c in cells[:4]),"big")
+        result["egt_status"] = {
+            "word_hex": f"{word:08X}" if word is not None else None,
+            "low_byte": low,
+            "shifted_byte": shifted,
+            "thermal_control_bits": low & 3 if low is not None else None,
+            "shifted_thermal_bits": shifted & 3 if shifted is not None else None,
+            "other_low_bits": low & 0xFC if low is not None else None,
+            "interpretation": "static_control_state_not_physical_regeneration",
+        }
+    return result
 
 
 def main():

@@ -78,7 +78,7 @@ class DpfGroupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             dpf.decode_group(68, bytes.fromhex("17657F 080B50 250000 250000"))
         with self.assertRaises(ValueError):
-            dpf.decode_group(69, bytes(12))
+            dpf.decode_group(71, bytes(12))
         with self.assertRaises(ValueError):
             dpf.decode_group(68, bytes(13))
         with self.assertRaises(ValueError):
@@ -108,7 +108,7 @@ class DpfGroupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             dpf.raw_interval(dpf.REGEN_LOCK_COUNT, 0)
 
-    def test_full_response_all_five_groups(self):
+    def test_full_response_all_groups(self):
         for group, layout in dpf.REPLY_LAYOUT.items():
             body = b"".join(bytes((0x25, 0, 0)) if cell is None else bytes((*cell, 42))
                             for cell in layout)
@@ -127,6 +127,39 @@ class DpfGroupTest(unittest.TestCase):
                    bytes.fromhex("6143 053C00 053C00 71FF81 71FF7F 016900 274600 076400 050900"))
         self.assertEqual(result["cells"][4]["status"], "unmapped")
         self.assertEqual(result["cells"][4]["raw_hex"], "016900")
+
+    def test_egt_word_byte_order_and_masks(self):
+        for low in range(256):
+            for shifted in (0,1,2,3,4,255):
+                body = b"".join(bytes((0x10,0xFF,x)) for x in (0x80,0x34,shifted,low))
+                result = dpf.decode_response(bytes.fromhex("2145"),
+                         bytes.fromhex("6145")+body+bytes.fromhex("250000")*4)
+                st = result["egt_status"]
+                self.assertEqual(st["word_hex"],f"8034{shifted:02X}{low:02X}")
+                self.assertEqual(st["thermal_control_bits"], low & 3)
+                self.assertEqual(st["shifted_thermal_bits"], shifted & 3)
+                self.assertEqual(st["other_low_bits"], low & 0xFC)
+                self.assertIsNone(result["regeneration_active"])
+                # Group 70 repeats only the low byte.
+                group70 = dpf.decode_response(bytes.fromhex("2146"),
+                          bytes.fromhex("614610FF")+bytes([low])+
+                          bytes.fromhex("3EC303300000300000")+bytes.fromhex("250000")*4)
+                self.assertEqual(group70["egt_status"]["thermal_control_bits"], low & 3)
+                self.assertIsNone(group70["egt_status"]["shifted_thermal_bits"])
+                self.assertIsNone(group70["egt_status"]["word_hex"])
+
+    def test_egt_unavailable_and_wrong_format(self):
+        r = dpf.decode_group(69,bytes.fromhex("10FF80 10FF00 250000 10FF04"))
+        self.assertIsNone(r["egt_status"]["word_hex"])
+        self.assertIsNone(r["egt_status"]["shifted_thermal_bits"])
+        self.assertEqual(r["egt_status"]["thermal_control_bits"],0)
+        self.assertEqual(r["egt_status"]["other_low_bits"],4)
+        self.assertIsNone(r["regeneration_active"])
+        r = dpf.decode_group(70,bytes.fromhex("250000 3EC300 300000 300000"))
+        self.assertIsNone(r["egt_status"]["thermal_control_bits"])
+        with self.assertRaises(ValueError):
+            dpf.decode_response(bytes.fromhex("2145"),
+                bytes.fromhex("6145 10FF00 10FF00 10FE00 10FF00 "+"250000 "*4))
 
     def test_full_response_rejects_mismatch_and_negative(self):
         request = bytes.fromhex("2144")
