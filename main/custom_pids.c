@@ -135,6 +135,7 @@ static void write_example(const char *path)
           "#  Formula  = A,B,C.. are reply data bytes; + - * / ( ) and {A:3} for bit 3 of A\n"
           "#  Header   = 0 for functional (broadcast) addressing, or an 11-bit CAN ECU id such as 7E0\n"
           "# Optional eighth column DieselCylinders (1..16): only for verified total mg/cyc per cylinder.\n"
+          "# Optional ninth column ReplyBytes: exact application reply length incl. service/id; physical 11-bit CAN header required.\n"
           "# Tire pressure (TPMS) is manufacturer specific: look up your make's mode-22 DIDs and add them here.\n"
           "ModePID,Description,Min,Max,Units,Formula,Header\n"
           "0133,Baro,0,255,kPa,A,0\n"
@@ -181,12 +182,13 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
         trim(line);
         if (!line[0] || line[0] == '#') continue;
         if (strncasecmp(line, "ModePID", 7) == 0) continue;
-        char *f7[8] = {0};
+        char *f7[9] = {0};
         int k = 0;
         char *p = line;
         f7[k++] = p;
-        while (k < 8 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
+        while (k < 9 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
         if (k < 6) { ESP_LOGW(TAG, "skip malformed line: %s", line); continue; }
+        if (strchr(f7[k-1], ',')) { sys_event(EV_WARN, "Custom PID refused: extra CSV columns"); continue; }
         for (int i = 0; i < k; i++) trim(f7[i]);
         custom_pid_t *c = &out[n];
         memset(c, 0, sizeof *c);
@@ -209,7 +211,7 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
         if (!read_only_service(c->cmd)) { sys_event(EV_WARN, "Custom PID %s refused: not a read-only service", c->cmd); continue; }
         size_t H = strlen(c->header);
         if (H && !((H == 3 || H == 6) && all_hex(c->header))) { sys_event(EV_WARN, "Custom PID header %s refused", c->header); continue; }
-        if (k == 8 && f7[7][0]) {
+        if (k >= 8 && f7[7][0]) {
             char *end;
             long cylinders = strtol(f7[7], &end, 10);
             if (*end || cylinders < 1 || cylinders > 16 || strcmp(f7[4], "mg/cyc") != 0 ||
@@ -218,6 +220,17 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
                 continue;
             }
             c->diesel_cylinders = (uint8_t)cylinders;
+        }
+        if (k == 9 && f7[8][0]) {
+            char *end;
+            long length = strtol(f7[8], &end, 10);
+            if (*end || length <= (long)(L/2) || length > (long)(64+L/2) ||
+                H != 3 || strtol(c->header, NULL, 16) > 0x7FF ||
+                strtol(c->header, NULL, 16) == 0x7DF) {
+                sys_event(EV_WARN, "Custom PID %s refused: invalid reply length or physical CAN header", c->cmd);
+                continue;
+            }
+            c->reply_bytes = (uint8_t)length;
         }
         char m[3] = {c->cmd[0], c->cmd[1], 0};
         int mode = (int)strtol(m, NULL, 16) + 0x40;

@@ -1227,7 +1227,7 @@ void sdlog_meta_set_json(const char *key, const char *json)
     xSemaphoreGive(s_lock);
 }
 
-void sdlog_meta_set_custom(size_t idx, const char *cmd, const char *name, const char *unit, const char *formula, const char *header, uint8_t diesel_cylinders)
+void sdlog_meta_set_custom(size_t idx, const char *cmd, const char *name, const char *unit, const char *formula, const char *header, uint8_t diesel_cylinders, uint8_t reply_bytes)
 {
     if (!s_meta) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -1241,6 +1241,7 @@ void sdlog_meta_set_custom(size_t idx, const char *cmd, const char *name, const 
     cJSON_AddStringToObject(e, "formula", formula);
     cJSON_AddStringToObject(e, "header", header);
     if (diesel_cylinders) cJSON_AddNumberToObject(e, "diesel_cylinders", diesel_cylinders);
+    if (reply_bytes) cJSON_AddNumberToObject(e, "reply_bytes", reply_bytes);
     cJSON_AddItemToArray(arr, e);
     meta_flush_locked();
     xSemaphoreGive(s_lock);

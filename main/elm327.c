@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "elm327.h"
+#include "elm_reply.h"
 #include "obd_ble.h"
 #include "econ.h"
 #include "obd_fresh.h"
@@ -198,6 +199,7 @@ int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_m
     size_t used = 0;
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     bool got_prompt = false;
+    bool overflow = false;
     while (!got_prompt) {
         int64_t left = deadline - esp_timer_get_time();
         if (left <= 0 || !s_link_up) break;
@@ -208,12 +210,14 @@ int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_m
             if (c == '>') { got_prompt = true; break; }
             if (c == '\0') continue;
             if (used + 1 < resp_sz) resp[used++] = c;
+            else overflow = true;
         }
     }
     resp[used] = 0;
     xSemaphoreGive(s_txn_lock);
     sched_kick();             /* a bounded step finished: the poll cycle is slow at worst, not hung */
 
+    if (overflow) { ESP_LOGW(TAG, "truncated reply on %s", cmd); return -1; }
     if (!got_prompt) {
         ESP_LOGW(TAG, "timeout on '%s' (got '%s')", cmd, resp);
         return s_link_up ? -1 : -2;
@@ -414,6 +418,12 @@ static void set_header(const char *hdr)
 static bool poll_custom(size_t idx)
 {
     custom_pid_t *c = &s_custom[idx];
+    const bool strict = c->reply_bytes || c->diesel_cylinders;
+    /* Do not keep a stale value when a strict acquisition fails. */
+    if (strict) {
+        STATUS_LOCK(); g_status.obd.custom_valid &= ~(1u << idx); STATUS_UNLOCK();
+    }
+    if (c->reply_bytes && strlen(s_default_header) != 3) return false;
     if (c->header[0] && !s_default_header[0]) return false;
     const char *hdr = c->header[0] ? c->header : s_poll_header;
     if (strcmp(s_cur_header, hdr) != 0) set_header(hdr);
@@ -422,10 +432,11 @@ static bool poll_custom(size_t idx)
     int rc = elm_transact(c->cmd, resp, sizeof resp, CONFIG_OBD_ELM_TIMEOUT_MS);
     if (rc <= 0 || resp_is_error(resp)) return false;
     uint8_t b[64];
-    int n = bytes_after_prefix(resp, c->prefix, b, sizeof b, NULL, 0);
+    int n = strict ? elm_reply_data(resp, c->prefix, c->reply_bytes, b, sizeof b)
+                   : bytes_after_prefix(resp, c->prefix, b, sizeof b, NULL, 0);
     if (n <= 0) return false;
     float v;
-    bool ok = c->diesel_cylinders ? custom_pid_eval_strict(c->formula, b, n, &v) : custom_pid_eval(c->formula, b, n, &v);
+    bool ok = strict ? custom_pid_eval_strict(c->formula, b, n, &v) : custom_pid_eval(c->formula, b, n, &v);
     if (!ok) return false;
     STATUS_LOCK();
     g_status.obd.custom[idx] = v;
@@ -745,7 +756,7 @@ static bool elm_initialise(void)
     STATUS_UNLOCK();
     for (size_t i = 0; i < s_custom_n; i++)
         sdlog_meta_set_custom(i, s_custom[i].cmd, s_custom[i].name, s_custom[i].unit, s_custom[i].formula, s_custom[i].header,
-                              s_custom[i].diesel_cylinders);
+                              s_custom[i].diesel_cylinders, s_custom[i].reply_bytes);
     return true;
 }
 

@@ -1,6 +1,7 @@
 /* Host unit tests for the pure-C modules: formula evaluator, custom PID loader, DTC decoding, fault engine.
  * Build and run:  make -C tests/host   (needs clang or gcc). */
 #include "ecu_select.h"
+#include "elm_reply.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -86,7 +87,7 @@ static void test_custom_csv(void)
           "221238,BadCount,0,100,mg/cyc,A,7E0,5x\n"
           "0902,BadMode,0,100,mg/cyc,A,7E0,5\n"
           "2E1234,Write,0,100,mg/cyc,A,7E0,5\n"
-          "221239,Extra,0,100,mg/cyc,A,7E0,5,4\n"
+          "221239,Extra,0,100,mg/cyc,A,7E0,5,4,0\n"
           "0105,Coolant,0,100,degC,A-40,0,\n", f);
     fclose(f);
     n = custom_pids_load(path, out, 8);
@@ -95,8 +96,64 @@ static void test_custom_csv(void)
     CHECK(!strcmp(out[1].unit, "mg/cyc") && !strcmp(out[1].header, "7E0"));
     out[2].diesel_cylinders = 4;
     CHECK(custom_pid_injection_index(out, n) == -1);
+    f = fopen(path, "w");
+    fputs("ModePID,Description,Min,Max,Units,Formula,Header,DieselCylinders,ReplyBytes\n"
+          "2144,Ash,0,255,g,F,7E0,,26\n"
+          "2144,TooShort,0,255,g,F,7E0,,2\n"
+          "2144,TooLong,0,255,g,F,7E0,,67\n"
+          "2144,Invalid,0,255,g,F,7E0,,26x\n"
+          "2144,Functional,0,255,g,F,7DF,,26\n"
+          "2144,NoHeader,0,255,g,F,0,,26\n"
+          "2144,InvalidHeader,0,255,g,F,800,,26\n"
+          "2144,Extra,0,255,g,F,7E0,,26,0\n"
+          "0133,Legacy,0,255,kPa,A,0\n", f);
+    fclose(f);
+    n = custom_pids_load(path, out, 8);
+    CHECK(n == 2);
+    CHECK(out[0].reply_bytes == 26 && out[0].diesel_cylinders == 0);
+    CHECK(out[1].reply_bytes == 0 && out[1].diesel_cylinders == 0);
     unlink(path);
     unlink("/tmp/carmind_test_pids.example.csv");
+}
+
+static void test_elm_reply(void)
+{
+    uint8_t bytes[64], old[64];
+    memset(bytes, 0xA5, sizeof bytes);
+    memset(old, 0xA5, sizeof old);
+    const char *flat = "614417657F080A50176530250000250000250000250000250000";
+    const char *multiline = "01A\n0:614417657F08\n1:0A501765302500\n2:00250000250000\n3:250000250000";
+    CHECK(elm_reply_data(flat, "6144", 26, bytes, sizeof bytes) == 24);
+    CHECK(bytes[0] == 0x17 && bytes[2] == 0x7F && bytes[5] == 0x50 && bytes[23] == 0);
+    memcpy(old,bytes,sizeof old);
+    CHECK(elm_reply_data(multiline, "6144", 26, bytes, sizeof bytes) == 24 && !memcmp(old,bytes,24));
+    CHECK(elm_reply_data(" \r\n01a\r\n0: 61 44 17 65 7f 08\r\n1: 0a 50 17 65 30 25 00\r\n"
+                         "2: 00 25 00 00 25 00 00\r\n3: 25 00 00 25 00 00\r\n", "6144", 26, bytes, sizeof bytes) == 24);
+    CHECK(elm_reply_data("410C1AF8", "410C", 4, bytes, sizeof bytes) == 2 && bytes[0]==0x1A && bytes[1]==0xF8);
+    CHECK(elm_reply_data("6228131234", "622813", 0, bytes, sizeof bytes) == 2);
+    memcpy(old,bytes,sizeof old);
+    const char *bad[] = {
+        "", "NO DATA", "7F2111", "7F2178", "6261441700", "A6144170",
+        "614417", "6144", "6144GG", "6144176",
+        "019\n0:614417657F08\n1:0A501765302500\n2:00250000250000\n3:250000250000",
+        "01A\n0:614417657F08\n2:00250000250000\n3:250000250000",
+        "01A\n0:614417657F08\n0:0A501765302500\n2:00250000250000\n3:250000250000",
+        "01A\n0:614417657F08\n1:0A501765302500\n2:00250000250000",
+        "01A\n0:614417657F08\n1:0A501765302500\n2:00250000250000\n3:25000025000000",
+        "01A\n0:614417657F08\n1:0A501765302500\n2:00250000250000\n3:250000250000\n614400",
+        "0:614417657F08\n1:0A501765302500",
+        "614417\n614417",
+        "000\n0:6144",
+        "FFF\n0:6144"
+    };
+    for (size_t j=0;j<sizeof bad/sizeof bad[0];j++) {
+        CHECK(elm_reply_data(bad[j], "6144", 26, bytes, sizeof bytes) < 0);
+        CHECK(!memcmp(bytes,old,sizeof bytes));
+    }
+    CHECK(elm_reply_data(flat, "6149", 26, bytes, sizeof bytes) < 0);
+    CHECK(elm_reply_data(flat, "6144", 26, bytes, 23) < 0);
+    CHECK(elm_reply_data("001A\n0:6144", "6144", 0, bytes, sizeof bytes) < 0);
+    CHECK(elm_reply_data("614417\n614417", "6144", 0, bytes, sizeof bytes) < 0);
 }
 
 static void test_dtc_decode(void)
@@ -670,6 +727,7 @@ int main(void)
     test_pattern();
     test_formula();
     test_custom_csv();
+    test_elm_reply();
     test_dtc_decode();
     test_fault_engine();
     test_ecu_select();

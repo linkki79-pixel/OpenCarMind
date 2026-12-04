@@ -268,6 +268,12 @@ The fuel estimate in L/h is the quantity in mg/cyc times rpm times cylinder coun
 
 No vehicle-specific quantity PID is supplied here. Verify the total quantity and the resulting consumption against independent measurements, especially during DPF regeneration, before relying on the estimate.
 
+### Strict custom PID replies
+
+For a verified custom PID with a fixed application reply length, the optional ninth column \`ReplyBytes\` specifies the total byte count including the positive service and identifier. Leave \`DieselCylinders\` (the eighth column) blank if the PID is not an injection quantity. Use an explicit verified 11-bit CAN request header, not 7DF or a functional/broadcast address. The existing six-, seven- and eight-column definitions remain supported.
+
+With \`ReplyBytes\`, the board accepts only one complete reply with the expected prefix, byte count and ordered ELM formatted multi-frame sequence (or a single fully assembled application message). A failed acquisition clears that custom value rather than reusing it. The strict parser also applies to opted-in diesel injection inputs. This is a framing check, not proof of ECU identity, physical scaling, or correct CAN sender addressing. Confirm these independently before relying on a custom PID.
+
 ### Fill-ups
 
 Enter each fill-up on the desktop app's Fuel page. The app sends them to the board, and the board corrects its fuel figures from what you pumped.

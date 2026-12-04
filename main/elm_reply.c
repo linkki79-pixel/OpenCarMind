@@ -1,0 +1,94 @@
+#include "elm_reply.h"
+#include <stdbool.h>
+#include <string.h>
+
+#define REPLY_MAX 70u
+
+typedef struct { const char *p; size_t n; } line_t;
+
+static bool horizontal(char c) { return c == ' ' || c == '\t'; }
+static bool newline(char c) { return c == '\r' || c == '\n'; }
+
+static int digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static bool next_line(const char **cursor, line_t *line)
+{
+    const char *p = *cursor;
+    while (*p) {
+        const char *start = p;
+        while (*p && !newline(*p)) p++;
+        const char *end = p;
+        while (*p && newline(*p)) p++;
+        while (start < end && horizontal(*start)) start++;
+        while (end > start && horizontal(end[-1])) end--;
+        if (end > start) {
+            line->p = start;
+            line->n = (size_t)(end - start);
+            *cursor = p;
+            return true;
+        }
+    }
+    *cursor = p;
+    return false;
+}
+
+static int hex_bytes(line_t line, uint8_t *dst, size_t cap)
+{
+    size_t i = 0, n = 0;
+    while (i < line.n) {
+        while (i < line.n && horizontal(line.p[i])) i++;
+        if (i == line.n) break;
+        if (i + 1 >= line.n || n == cap) return -1;
+        int a = digit(line.p[i]), b = digit(line.p[i+1]);
+        if (a < 0 || b < 0) return -1;
+        dst[n++] = (uint8_t)(a * 16 + b);
+        i += 2;
+    }
+    return (int)n;
+}
+
+int elm_reply_data(const char *reply, const char *prefix, size_t expected_bytes,
+                   uint8_t *out, size_t capacity)
+{
+    if (!reply || !prefix || !out || !capacity || expected_bytes > REPLY_MAX) return -1;
+    size_t plen = strlen(prefix);
+    uint8_t wanted[6], data[REPLY_MAX];
+    if (!plen || plen > sizeof wanted * 2 || (plen & 1)) return -1;
+    int pre = hex_bytes((line_t){prefix, plen}, wanted, sizeof wanted);
+    if (pre <= 0 || (size_t)pre * 2 != plen) return -1;
+
+    const char *cursor = reply;
+    line_t line;
+    if (!next_line(&cursor, &line)) return -1;
+    size_t used = 0;
+    if (line.n == 3 && digit(line.p[0]) >= 0 && digit(line.p[1]) >= 0 && digit(line.p[2]) >= 0) {
+        size_t declared = (size_t)(digit(line.p[0])*256 + digit(line.p[1])*16 + digit(line.p[2]));
+        if (declared <= 7 || declared > sizeof data || (expected_bytes && declared != expected_bytes)) return -1;
+        unsigned seq = 0;
+        while (used < declared) {
+            if (!next_line(&cursor, &line) || line.n < 3 || digit(line.p[0]) != (int)(seq & 15u) ||
+                line.p[1] != ':') return -1;
+            size_t segment = seq == 0 ? 6 : 7;
+            if (segment > declared-used) segment = declared-used;
+            int n = hex_bytes((line_t){line.p+2,line.n-2}, data+used, segment);
+            if (n < 0 || (size_t)n != segment) return -1;
+            used += (size_t)n;
+            seq++;
+        }
+    } else {
+        int n = hex_bytes(line, data, sizeof data);
+        if (n <= 0) return -1;
+        used = (size_t)n;
+    }
+    if (next_line(&cursor, &line)) return -1;
+    if ((expected_bytes && used != expected_bytes) || used <= (size_t)pre ||
+        used-(size_t)pre > capacity || memcmp(data,wanted,(size_t)pre)) return -1;
+    memcpy(out, data+pre, used-(size_t)pre);
+    return (int)(used-(size_t)pre);
+}

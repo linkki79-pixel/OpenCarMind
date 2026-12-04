@@ -729,7 +729,8 @@
           "unit": "",
           "formula": "",
           "header": "",
-          "diesel_cylinders": "optional cylinder count for injection estimates"
+          "diesel_cylinders": "optional cylinder count for injection estimates",
+          "reply_bytes": "optional expected application reply length including service and identifier"
         }
       ],
       "time_sync": {
