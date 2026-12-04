@@ -12,6 +12,17 @@ For the fuel word, the ECU's integer transform is `min(65534, floor(694*x/217))`
 
 Reference: [Mercedes-Benz Sprinter model series 906 Body/Equipment Mounting Directives (21 August 2006), p. 231](https://www.diysprinter.co.uk/reference/UK-body-builders-arl_sprinterbm906_uk.pdf#page=231), current fuel use signal 0x301B (PSM).
 
-Before using the candidate on the board, record the correct powertrain CAN bus with a listen-only interface. Verify cadence, frame availability, decoding and agreement with an independent fuel reference. The OBD connector may expose a separate diagnostic CAN bus. An ELM327 that supports normal OBD queries does not necessarily expose the powertrain broadcasts. No DPF regeneration flag is claimed. No proprietary ECU image or calibration database is included.
+Before using the candidate on the board, record the correct powertrain CAN bus with a listen-only interface. Verify cadence, frame availability, decoding and agreement with an independent fuel reference. The OBD connector may expose a separate diagnostic CAN bus. An ELM327 that supports normal OBD queries does not necessarily expose the powertrain broadcasts. No DPF regeneration flag is claimed. D7 bit 5 is a text-warning candidate and D7 bit 4 is a rear-window-heater/load-request candidate. Static traces identify the reference variables as PFlt_stTxtMsg and the combined PFlt_stRearWinHtg/OxiCat_stRearWinHtg. They do not establish active regeneration, soot mass or diagnostic PID support. BA never sets D7 bit 6; an inconsistent byte keeps its raw value but does not produce candidate status bits. No proprietary ECU image or calibration database is included.
 
 Run `make -C tests/host` for the synthetic frame tests, including all 65,536 possible fuel words. These tests prove decoder consistency, not vehicle compatibility.
+
+## Replay a passive capture
+
+Build the read-only tool and select exactly one recorded CAN interface:
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Imain tools/crafter_can_replay.c main/crafter_can.c -o /tmp/crafter_can_replay
+/tmp/crafter_can_replay can0 < capture.log > decoded.csv
+```
+
+Input is the classic CAN log format from candump -L. There is one output row per recognized frame, with raw payload, time, interval since the same frame type, decoded values and explicitly named candidates. Empty fields mean unavailable, not zero. No values are carried forward. The program opens no CAN socket, ignores other channels, extended IDs, CAN FD and RTR, and returns a nonzero exit status for malformed records or backwards timestamps. Do not interpret text-warning or heater-request bits as active regeneration. The CSV can be aligned with independently recorded ECU measurements. The replay tests use synthetic frames only.

@@ -381,6 +381,18 @@ static void test_crafter_can(void)
     /* 4.00 L/h produces 1279 counts in the BA candidate transform. */
     memset(data, 0, sizeof data); data[5] = 0x04; data[6] = 0xFF;
     CHECK(crafter_ba_can_decode(0x608, false, false, data, 8, &out) && out.valid_mask == 1 && NEAR(out.value[0], 4.0f));
+    /* All D7 values, even with no usable fuel word. Do not treat either bit as regeneration. */
+    data[5] = data[6] = 0xFF;
+    for (unsigned v = 0; v < 256; v++) {
+        data[7] = (uint8_t)v;
+        bool layout = (v & 0x40) == 0;
+        CHECK(crafter_ba_can_decode(0x608, false, false, data, 8, &out) &&
+              out.valid_mask == 0 && out.status_raw == v && out.status_matches_ba_layout == layout &&
+              out.dpf_text_bit == (layout && (v & 0x20) != 0) &&
+              out.heater_request_bit == (layout && (v & 0x10) != 0));
+    }
+    CHECK(crafter_ba_can_decode(0x308, false, false, data, 8, &out) &&
+          !out.status_matches_ba_layout && !out.dpf_text_bit && !out.heater_request_bit);
 }
 
 static void test_econ(void)

@@ -30,6 +30,12 @@ bool crafter_ba_can_decode(uint32_t id, bool extended, bool remote, const uint8_
     } else if (id == 0x608) {
         out->kind = CRAFTER_CAN_FUEL;
         uint32_t v = out->raw[0] = be16(data + 5);
+        out->status_raw = data[7];
+        out->status_matches_ba_layout = (data[7] & 0x40) == 0;
+        if (out->status_matches_ba_layout) {
+            out->dpf_text_bit = (data[7] & 0x20) != 0;
+            out->heater_request_bit = (data[7] & 0x10) != 0;
+        }
         /* BA encodes a centi-L/h candidate x as floor(694*x/217), capped at
            0xFFFE. Only accept words produced by that exact integer transform. */
         if (v < 0xFFFE) {

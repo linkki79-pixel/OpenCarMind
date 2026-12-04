@@ -16,6 +16,10 @@ typedef struct {
     float value[4];        /* RPM, Nm or L/h; use only bits set in valid_mask */
     uint8_t valid_mask;
     uint8_t candidate_mask; /* valid values whose physical scale still needs vehicle validation */
+    uint8_t status_raw;     /* 0x608 D7, independent of fuel-word validity */
+    bool status_matches_ba_layout; /* BA encoder leaves D7 bit 6 clear */
+    bool dpf_text_bit;      /* text-warning candidate, not an active-regeneration state */
+    bool heater_request_bit; /* DPF or oxidation catalyst load-request candidate */
 } crafter_can_sample_t;
 
 /* Standard 11-bit, non-RTR frames, exactly eight data bytes. True means recognized,
