@@ -166,7 +166,7 @@ carmind_tests: $(SRCS) ../../main/custom_pids.h ../../main/fault_engine.h ../../
 	$(CC) $(CFLAGS) -o $@ $(SRCS) -lm
 
 # CarMind R.E.V learners (fuel head, airflow constant, calibration, state file) and the fuel source picker
-REV_SRCS = test_rev_learn.c ../../main/rev_diesel.c ../../main/rev_learn.c ../../main/rev_torque.c ../../main/rev_tank.c ../../main/rev_cal.c ../../main/rev_state.c ../../main/econ.c
+REV_SRCS = test_rev_learn.c ../../main/rev_diesel.c ../../main/rev_diesel_store.c ../../main/custom_pids.c ../../main/rev_learn.c ../../main/rev_torque.c ../../main/rev_tank.c ../../main/rev_cal.c ../../main/rev_state.c ../../main/econ.c
 rev: rev_tests tank_tests
 	./rev_tests
 	./tank_tests
@@ -174,7 +174,7 @@ rev: rev_tests tank_tests
 tank_tests: test_rev_tank.c ../../main/rev_tank.c ../../main/rev_tank.h
 	$(CC) $(CFLAGS) -o $@ test_rev_tank.c ../../main/rev_tank.c -lm
 
-rev_tests: $(REV_SRCS) ../../main/rev_learn.h ../../main/rev_cal.h ../../main/rev_state.h ../../main/econ.h ../../main/ml_params_rev.h
+rev_tests: $(REV_SRCS) ../../main/rev_learn.h ../../main/rev_cal.h ../../main/rev_state.h ../../main/econ.h ../../main/ml_params_rev.h ../../main/rev_diesel.h ../../main/rev_diesel_store.h ../../main/custom_pids.h
 	$(CC) $(CFLAGS) -o $@ $(REV_SRCS) -lm
 
 # EdgeOS AI services: the release table under overload, the degrade order against the OS ladder, the seqlock and ring

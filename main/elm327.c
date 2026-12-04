@@ -7,6 +7,7 @@
 #include "ml_infer.h"
 #include "rev_task.h"
 #include "rev_diesel.h"
+#include "rev_diesel_store.h"
 #include "sched_mon.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -138,6 +139,16 @@ static bool         s_diesel_configured;
 static int s_diesel_proxy_idx=-1,s_diesel_request_idx=-1;
 static rev_diesel_identity_t s_fuel_identity;
 EXT_RAM_BSS_ATTR static rev_diesel_t s_diesel_model;
+EXT_RAM_BSS_ATTR static rev_diesel_store_key_t s_diesel_key;
+EXT_RAM_BSS_ATTR static rev_diesel_store_scratch_t s_diesel_disk;
+#define DIESEL_SAVE_MS 60000u
+static bool s_diesel_key_ok,s_diesel_store_enabled,s_diesel_save_failed;
+static uint32_t s_diesel_generation,s_diesel_loaded_labels,s_diesel_saved_labels,
+                s_diesel_saved_invalidated,s_diesel_last_save_ms;
+static unsigned s_diesel_loaded_cells;
+static rev_diesel_store_result_t s_diesel_load_result;
+static uint32_t s_diesel_identity_epoch;
+
 static uint64_t s_cycle_fields[2];
 static uint8_t s_cycle_custom_good,s_cycle_custom_attempted;
 static uint32_t s_custom_ms[CUSTOM_PID_MAX];
@@ -376,6 +387,7 @@ static uint32_t s_level_seen_ms;                    /* fuel-level read time last
 static bool poll_pid(uint8_t pid)
 {
     if(s_default_header[0] && strcmp(s_cur_header,s_poll_header))return false;
+    uint32_t epoch=s_link_epoch;
     uint8_t b[16];
     int n;
     /* Strict one-reply parsing for diesel identity and candidate label/features.
@@ -389,7 +401,7 @@ static bool poll_pid(uint8_t pid)
         n=rc>0&&!resp_is_error(resp)?elm_reply_data(resp,prefix,(pid==0x5E||pid==0x0C)?4:3,b,sizeof b):-1;
         if(pid==0x5E && n<=0 && resp[0] && strcmp(resp,"NO DATA"))s_cycle_rate_bad=true;
     }else n=query_pid(pid,b,sizeof b,NULL,0);
-    if(n<=0)return false;
+    if(n<=0||!s_link_up||epoch!=s_link_epoch)return false;
     bool any = false;
     STATUS_LOCK();
     for (int i = 0; i < F_COUNT; i++) {
@@ -693,6 +705,58 @@ static void pick_engine_ecu(void)
     sched_set_expected(job, false);
 }
 
+/* Mode-09 identity is read only after the physical engine is selected.
+ * Filter restoration is mandatory, including a failed identity read.
+ * No guessed CALID/CVN and no security/session requests. */
+static int diesel_identity_info(uint8_t pid,size_t item_size,unsigned max_items,
+                                const char *rx,uint8_t *out,size_t cap)
+{
+    char cmd[8],resp[256]="";
+    snprintf(cmd,sizeof cmd,"09%02X",pid);
+    int rc=-1;
+    elm_filter_result_t f=elm_filtered_read(elm_transact,custom_read_active,rx,cmd,
+                                           resp,sizeof resp,CONFIG_OBD_ELM_TIMEOUT_MS,&rc);
+    if(f==ELM_FILTER_REINIT)s_adapter_reinit=true;
+    if(f!=ELM_FILTER_OK||s_diesel_identity_epoch!=s_link_epoch||!custom_read_active())return -1;
+    return elm_vehicle_info(resp,pid,item_size,out,cap,max_items);
+}
+
+static void diesel_identify_storage(const char *protocol,const char *broadcast_vin)
+{
+    s_diesel_key_ok=false;
+    memset(&s_diesel_key,0,sizeof s_diesel_key);
+    if(!rev_diesel_identity_active(&s_fuel_identity)||!s_diesel_pair_allowed||
+       !ml_rev_active()||sched_safe_mode()||!sdlog_ok()||!custom_read_active())return;
+#if CONFIG_OBD_BLE_PAIR_CONFIRM && BOARD_MOSAICO
+    if(obd_ble_adapter_changed())return;
+#endif
+    char pn=protocol[0]=='A'?protocol[1]:protocol[0];
+    if((pn!='6'&&pn!='8')||strlen(s_poll_header)!=3||
+       s_poll_header[0]!='7'||s_poll_header[1]!='E'||s_poll_header[2]<'0'||s_poll_header[2]>'7')return;
+    rev_diesel_label_t source=pid_supported(0x5E)?REV_DIESEL_LABEL_PID:
+        s_diesel_proxy_idx>=0?REV_DIESEL_LABEL_ECU_PROXY:REV_DIESEL_LABEL_NONE;
+    if(source==REV_DIESEL_LABEL_NONE)return;
+    const custom_pid_t *proxy=s_diesel_proxy_idx>=0?&s_custom[s_diesel_proxy_idx]:NULL;
+    const custom_pid_t *request=s_diesel_request_idx>=0?&s_custom[s_diesel_request_idx]:NULL;
+    char rx[4]="7E8";
+    unsigned hex=8u+(unsigned)(s_poll_header[2]-'0');
+    rx[2]="0123456789ABCDEF"[hex];
+    uint8_t vin[17],calids[16*REV_DIESEL_ID_ITEMS],cvns[4*REV_DIESEL_ID_ITEMS];
+    s_diesel_identity_epoch=s_link_epoch;
+    set_header(s_poll_header);
+    if(strcmp(s_cur_header,s_poll_header))return;
+    if(diesel_identity_info(2,17,1,rx,vin,sizeof vin)!=1)return;
+    /* A conflicting broadcast identification is not silently reconciled. */
+    if(broadcast_vin[0]&&(strlen(broadcast_vin)!=17||memcmp(vin,broadcast_vin,17)))return;
+    int count=diesel_identity_info(4,16,REV_DIESEL_ID_ITEMS,rx,calids,sizeof calids);
+    if(count<=0)return;
+    int n=diesel_identity_info(6,4,REV_DIESEL_ID_ITEMS,rx,cvns,sizeof cvns);
+    if(n!=count)return;
+    s_diesel_key_ok=rev_diesel_store_key_make(&s_diesel_key,vin,calids,cvns,(unsigned)count,
+        pn,s_poll_header,s_fuel_identity.reported,source,s_supported,proxy,request);
+    if(s_diesel_key_ok)sys_event(EV_INFO,"Diesel memory: ECU identity acquired");
+}
+
 static bool elm_initialise(void)
 {
     char resp[256];
@@ -858,6 +922,8 @@ static bool elm_initialise(void)
     }
     ml_set_factory_suppressed(rev_diesel_identity_suppressed(&s_fuel_identity));
     if (s_injection_idx >= 0 && !pid_supported(0x0C)) s_injection_idx = -1;
+    diesel_identify_storage(protocol,vin);
+    if(s_adapter_reinit || !custom_read_active())return false;
     probe_resp_count(protocol);
     fault_engine_reset();
     STATUS_LOCK();
@@ -879,19 +945,85 @@ static bool elm_initialise(void)
 /* ------------------------------------------------------------------ main task */
 /* The drive is over (ignition off, link lost or the user is powering off): save and close the session, stop the jobs that
    expect rows, and leave the logging state so the power line, the USB door and the upload see a parked car. */
+static bool diesel_store_identity_current(void)
+{
+    if(!s_diesel_key_ok||!rev_diesel_identity_active(&s_fuel_identity)||
+       s_fuel_identity.reported!=s_diesel_key.fuel_type)return false;
+#if CONFIG_OBD_BLE_PAIR_CONFIRM && BOARD_MOSAICO
+    if(obd_ble_adapter_changed())return false;
+#endif
+    return true;
+}
+
+static void diesel_store_begin(uint32_t now)
+{
+    rev_diesel_init(&s_diesel_model);
+    s_diesel_store_enabled=false;s_diesel_save_failed=false;
+    s_diesel_generation=s_diesel_loaded_labels=s_diesel_saved_labels=s_diesel_saved_invalidated=0;
+    s_diesel_loaded_cells=0;s_diesel_last_save_ms=now;
+    s_diesel_load_result=REV_DIESEL_STORE_EMPTY;
+    if(!s_diesel_learner_enabled||s_diesel_identity_epoch!=s_link_epoch||!diesel_store_identity_current())return;
+    s_diesel_load_result=sdlog_diesel_load(&s_diesel_key,&s_diesel_model,&s_diesel_disk,&s_diesel_generation);
+    s_diesel_store_enabled=s_diesel_load_result==REV_DIESEL_STORE_EMPTY||
+        s_diesel_load_result==REV_DIESEL_STORE_LOADED||s_diesel_load_result==REV_DIESEL_STORE_RECOVERED;
+    s_diesel_loaded_labels=s_diesel_saved_labels=s_diesel_model.labels;
+    s_diesel_saved_invalidated=s_diesel_model.invalidated;
+    s_diesel_loaded_cells=rev_diesel_training_cells(&s_diesel_model);
+    if(s_diesel_load_result==REV_DIESEL_STORE_LOADED||s_diesel_load_result==REV_DIESEL_STORE_RECOVERED)
+        sys_event(EV_INFO,"Diesel memory restored; fresh validation required");
+    else if(!s_diesel_store_enabled)sys_event(EV_WARN,"Diesel memory unavailable; session learning only");
+}
+
+static void diesel_store_checkpoint(uint32_t now,bool ending)
+{
+    if(!s_diesel_store_enabled)return;
+    /* A disconnected link can safely save its last acquired model at drive
+       end; never save under a conflicting identity or changed label source. */
+    if(!diesel_store_identity_current()||
+       (s_diesel_model.source!=REV_DIESEL_LABEL_NONE&&s_diesel_model.source!=s_diesel_key.source)||
+       (!ending&&s_diesel_identity_epoch!=s_link_epoch)){
+        s_diesel_store_enabled=false;
+        sys_event(EV_WARN,"Diesel memory disabled: identity or source changed");
+        return;
+    }
+    if(!s_diesel_model.labels||
+       (s_diesel_model.labels==s_diesel_saved_labels&&
+        s_diesel_model.invalidated==s_diesel_saved_invalidated))return;
+    if(!ending&&now-s_diesel_last_save_ms<DIESEL_SAVE_MS)return;
+    s_diesel_last_save_ms=now;
+    bool ok=sdlog_diesel_save(&s_diesel_key,&s_diesel_model,&s_diesel_disk,&s_diesel_generation);
+    if(ok){
+        s_diesel_saved_labels=s_diesel_model.labels;
+        s_diesel_saved_invalidated=s_diesel_model.invalidated;
+        s_diesel_save_failed=false;
+    }else{
+        if(!s_diesel_save_failed)sys_event(EV_WARN,"Diesel memory checkpoint not saved");
+        s_diesel_save_failed=true;
+    }
+}
+
 static void diesel_summary(void)
 {
     if(!rev_diesel_identity_suppressed(&s_fuel_identity))return;
-    char json[384];
-    snprintf(json,sizeof json,"{\"mode\":\"session_local\",\"active\":%s,\"enabled\":%s,\"reported_fuel_type\":%d,"
+    char json[640];
+    const char *memory=!s_diesel_key_ok?"identity_unavailable":
+        s_diesel_load_result==REV_DIESEL_STORE_BLOCKED?"blocked":
+        s_diesel_load_result==REV_DIESEL_STORE_IO?"io_unavailable":
+        !s_diesel_store_enabled?"session_only":"vehicle_bound";
+    snprintf(json,sizeof json,"{\"mode\":\"%s\",\"active\":%s,\"enabled\":%s,\"reported_fuel_type\":%d,"
         "\"source\":\"%s\",\"labels\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"invalidated\":%lu,"
-        "\"ready_cells\":%u,\"estimates\":%lu,\"source_changes\":%lu,\"vehicle_validated\":false}",
+        "\"ready_cells\":%u,\"estimates\":%lu,\"source_changes\":%lu,"
+        "\"memory\":\"%s\",\"generation\":%lu,\"restored_labels\":%lu,\"restored_cells\":%u,"
+        "\"saved_labels\":%lu,\"save_failed\":%s,\"vehicle_validated\":false}",
+        s_diesel_store_enabled?"vehicle_bound":"session_local",
         rev_diesel_identity_active(&s_fuel_identity)?"true":"false",s_diesel_learner_enabled?"true":"false",
         s_fuel_identity.reported,s_diesel_model.source==REV_DIESEL_LABEL_PID?"pid":
         s_diesel_model.source==REV_DIESEL_LABEL_ECU_PROXY?"ecu_proxy":"none",
         (unsigned long)s_diesel_model.labels,(unsigned long)s_diesel_model.accepted,(unsigned long)s_diesel_model.rejected,
         (unsigned long)s_diesel_model.invalidated,rev_diesel_ready_cells(&s_diesel_model),
-        (unsigned long)s_diesel_model.estimates,(unsigned long)s_diesel_model.source_changes);
+        (unsigned long)s_diesel_model.estimates,(unsigned long)s_diesel_model.source_changes,
+        memory,(unsigned long)s_diesel_generation,(unsigned long)s_diesel_loaded_labels,s_diesel_loaded_cells,
+        (unsigned long)s_diesel_saved_labels,s_diesel_save_failed?"true":"false");
     sdlog_meta_set_json("diesel_learning",json);
 }
 
@@ -925,6 +1057,7 @@ static void end_drive(sched_job_t poll_job)
     sched_set_expected(poll_job, false);
     ml_drive_ended();
     if(s_factory_drive_active){rev_drive_ended();s_factory_drive_active=false;}
+    diesel_store_checkpoint((uint32_t)(esp_timer_get_time()/1000),true);
     diesel_summary();
     sdlog_end_drive();
     STATUS_LOCK();
@@ -1099,7 +1232,8 @@ static void obd_task(void *arg)
         if (s_halt) continue;                                     /* stopped for power-off: wait for elm_resume() */
         if (s_explore_req && s_link_up) run_explore();
 
-        if (!elm_initialise()) {
+        uint32_t drive_epoch=s_link_epoch;
+        if (!elm_initialise() || !s_link_up || drive_epoch!=s_link_epoch) {
             if (s_link_up) {
                 vTaskDelay(pdMS_TO_TICKS(s_explore_req ? 10 : 5000));
                 if (s_link_up) xEventGroupSetBits(s_ev, LINK_UP_BIT);
@@ -1170,8 +1304,8 @@ static void obd_task(void *arg)
         STATUS_UNLOCK();
         s_factory_drive_active=!rev_diesel_identity_suppressed(&s_fuel_identity);
         if(s_factory_drive_active)rev_drive_started();
-        rev_diesel_init(&s_diesel_model);
         s_diesel_learner_enabled=ml_rev_active() && s_diesel_pair_allowed && !sched_safe_mode();
+        diesel_store_begin((uint32_t)(esp_timer_get_time()/1000));
         bool suppress_factory=rev_diesel_identity_suppressed(&s_fuel_identity);
         ml_set_factory_suppressed(suppress_factory);
         sdlog_meta_set_ml(ml_model_key(ml_model_active()), suppress_factory?1.0f:rev_cal_factor());
@@ -1179,7 +1313,7 @@ static void obd_task(void *arg)
         char resp[64];
         s_in_drive = true;
 
-        while (s_link_up && !s_halt && !s_explore_req) {
+        while (s_link_up && drive_epoch==s_link_epoch && !s_halt && !s_explore_req) {
             sched_begin(poll_job);
             if (strcmp(s_cur_header, s_poll_header) != 0) set_header(s_poll_header);   /* the DTC read below goes to every computer */
             s_cycle_fields[0]=s_cycle_fields[1]=0;
@@ -1187,7 +1321,7 @@ static void obd_task(void *arg)
             s_cycle_rate_bad=false;
             bool any_ok = false, rpm_read = false, injection_read = false;
             uint32_t injection_ms = 0;
-            for (int i = 0; i < nf && s_link_up && !s_halt; i++) {
+            for (int i = 0; i < nf && s_link_up && drive_epoch==s_link_epoch && !s_halt; i++) {
                 if (s_injection_idx >= 0 && fast[i] == 0x0C) continue;  /* read RPM together with injection below */
                 any_ok |= poll_pid(fast[i]);
             }
@@ -1198,7 +1332,7 @@ static void obd_task(void *arg)
             }
             /* a few slow PIDs per cycle, round robin; the injection input has its own slot */
             int total_slow = ns + nc;
-            for (int k = 0; k < SLOW_PER_CYCLE && total_slow > 0 && s_link_up && !s_halt && !s_adapter_reinit; k++) {
+            for (int k = 0; k < SLOW_PER_CYCLE && total_slow > 0 && s_link_up && drive_epoch==s_link_epoch && !s_halt && !s_adapter_reinit; k++) {
                 int idx = (slow_i++) % total_slow;
                 if (idx < ns) {
                     /* A custom read may have changed the header on the previous slot. */
@@ -1214,11 +1348,11 @@ static void obd_task(void *arg)
                     size_t j=custom_slots[idx-ns];
                     uint8_t mask=custom_pid_query_mask(s_custom,s_custom_n,j);
                     if(pair_groups&&(mask&proxy_members))poll_custom((size_t)s_diesel_request_idx);
-                    if(!s_adapter_reinit&&s_link_up&&!s_halt&&!s_explore_req)poll_custom(j);
+                    if(!s_adapter_reinit&&s_link_up&&drive_epoch==s_link_epoch&&!s_halt&&!s_explore_req)poll_custom(j);
                 }
                 if (slow_i % total_slow == 0) slow_passes++;
             }
-            if (s_adapter_reinit || !s_link_up || s_halt || s_explore_req) { sched_end(poll_job); break; }
+            if (s_adapter_reinit || !s_link_up || drive_epoch!=s_link_epoch || s_halt || s_explore_req) { sched_end(poll_job); break; }
             if (strcmp(s_cur_header, s_poll_header) != 0) set_header(s_poll_header);
             /* raw-only PIDs: one per cycle, only every Nth pass, so the fast loop stays quick */
             if ((!s_default_header[0]||!strcmp(s_cur_header,s_poll_header)) && nr > 0 &&
@@ -1228,7 +1362,7 @@ static void obd_task(void *arg)
                 uint8_t pid = raw[(raw_i++) % nr];
                 if (query_pid(pid, b, sizeof b, hex, sizeof hex) > 0) sdlog_write_raw(pid, hex);
             }
-            if (!s_link_up || s_halt) { sched_end(poll_job); break; }   /* every exit ends the run, or the watchdog stays subscribed */
+            if (!s_link_up || drive_epoch!=s_link_epoch || s_halt) { sched_end(poll_job); break; }   /* every exit ends the run, or the watchdog stays subscribed */
 
             int64_t now = esp_timer_get_time();
             if (now - last_rv > 10 * 1000000LL) {
@@ -1243,19 +1377,19 @@ static void obd_task(void *arg)
                 poll_dtcs();
                 last_dtc = now;
             }
-            if (s_injection_idx >= 0 && s_link_up && !s_halt) {
+            if (s_injection_idx >= 0 && s_link_up && drive_epoch==s_link_epoch && !s_halt) {
                 /* Read this pair last and back-to-back, after any long diagnostic transactions. */
                 if (strcmp(s_cur_header, s_poll_header) != 0) set_header(s_poll_header);
                 if (strcmp(s_cur_header, s_poll_header) == 0) {
                     rpm_read = poll_pid(0x0C);
                     any_ok |= rpm_read;
-                    if (rpm_read && s_link_up && !s_halt) {
+                    if (rpm_read && s_link_up && drive_epoch==s_link_epoch && !s_halt) {
                         injection_read = poll_custom((size_t)s_injection_idx);
                         injection_ms = (uint32_t)(esp_timer_get_time() / 1000);
                     }
                 }
             }
-            if (!s_link_up || s_halt || s_adapter_reinit || s_explore_req) { sched_end(poll_job); break; }
+            if (!s_link_up || drive_epoch!=s_link_epoch || s_halt || s_adapter_reinit || s_explore_req) { sched_end(poll_job); break; }
 
             if (any_ok) {
                 consecutive_fail = 0;
@@ -1305,7 +1439,7 @@ static void obd_task(void *arg)
                     rev_est_t re={0};
                     if(!suppress)rev_estimates(&snap,&re);
                     uint32_t now_ms=(uint32_t)(t_us/1000);
-                    bool diesel_ok=rev_diesel_identity_active(&s_fuel_identity);
+                    bool diesel_ok=rev_diesel_identity_active(&s_fuel_identity)&&drive_epoch==s_link_epoch&&s_link_up;
                     bool fresh_rate=diesel_fresh_field(&snap,F_fuel_rate,now_ms);
                     econ_in_t in={
                         .rate_ok=suppress?fresh_rate:OBD_HAS(&snap,F_fuel_rate),.rate_lph=snap.f[F_fuel_rate],
@@ -1314,14 +1448,23 @@ static void obd_task(void *arg)
                         .model_ok=!suppress&&model_ok,.model_lph=ms.last_est[2],
                         .phys_ok=re.phys_ok,.phys_maf_gps=re.phys_maf_gps,
                         .learned_ok=re.learned_ok,.learned_lph=re.learned_lph,.prefer=re.prefer};
+                    if(s_diesel_store_enabled && !diesel_store_identity_current()){
+                        /* Never reuse a restored fit after its identity conflicts.
+                           Keep the earlier files untouched. */
+                        s_diesel_store_enabled=false;
+                        rev_diesel_init(&s_diesel_model);
+                    }
                     if(diesel_ok){
                         in.diesel_ecu_ok=diesel_custom_fresh(&snap,s_diesel_proxy_idx,now_ms);
                         if(in.diesel_ecu_ok)in.diesel_ecu_lph=snap.custom[s_diesel_proxy_idx];
                         if(!(in.diesel_ecu_lph>=0&&in.diesel_ecu_lph<=120))in.diesel_ecu_ok=false;
-                        bool learn=s_diesel_learner_enabled && ml_rev_active();
+                        bool learn=s_diesel_learner_enabled && ml_rev_active() && drive_epoch==s_link_epoch;
 #if CONFIG_OBD_BLE_PAIR_CONFIRM && BOARD_MOSAICO
                         learn=learn&&!obd_ble_adapter_changed();
 #endif
+                        if(learn && ((fresh_rate&&in.rate_lph<=0.1f) ||
+                           (!pid_supported(0x5E)&&in.diesel_ecu_ok&&in.diesel_ecu_lph<=0.1f)))
+                            s_diesel_model.latest_label_positive=false;
                         rev_diesel_input_t features;
                         if(learn && diesel_features(&snap,now_ms,&features)){
                             /* One stable label family per vehicle support set. Never learn from a computed
@@ -1392,6 +1535,7 @@ static void obd_task(void *arg)
 #endif
                 pattern_step(&snap);
                 sdlog_write_row(&snap);
+                diesel_store_checkpoint((uint32_t)(esp_timer_get_time()/1000),false);
             } else if (++consecutive_fail > 10 || esp_timer_get_time() - last_ok > ECU_QUIET_US) {
                 sys_event(EV_WARN, "ECU stopped answering: drive ended");
                 sched_end(poll_job);

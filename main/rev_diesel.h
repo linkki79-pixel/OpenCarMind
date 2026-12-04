@@ -1,5 +1,5 @@
 /* Diesel-only local fuel estimator. No gasoline prior or dynamic allocation.
- * One owning OBD task, reset per drive. No persisted or synthetic weights.
+ * One owning OBD task. Persist training statistics separately; fresh validation per drive.
  * Train on distinct fresh ECU fuel observations, then freeze and validate
  * on later observations from the same feature cell and label source. */
 #pragma once
@@ -34,7 +34,7 @@ typedef struct {
     float low[3], high[3];
     float sum, mean, check_abs, check_max, live_mae;
     uint8_t train_n, check_n;
-    bool ready;
+    bool ready, restored; /* restored: no current-drive support timestamp yet */
 } rev_diesel_cell_t;
 
 typedef struct {
@@ -67,6 +67,22 @@ bool rev_diesel_observe(rev_diesel_t *m, const rev_diesel_input_t *in,
 bool rev_diesel_predict(rev_diesel_t *m, const rev_diesel_input_t *in,
                         uint32_t now_ms, float *lph);
 unsigned rev_diesel_ready_cells(const rev_diesel_t *m);
+/* Only the sufficient training statistics survive reboot. No timestamp,
+ * live prediction permission, label positivity or partial holdout is restored.
+ * Use fixed-width fields, never serialize a native bool. */
+typedef struct {
+    uint32_t key, train_n;
+    float low[3], high[3], sum;
+} rev_diesel_saved_cell_t;
+typedef struct {
+    uint32_t source, labels, accepted, rejected, invalidated, source_changes;
+    rev_diesel_saved_cell_t cells[REV_DIESEL_CELLS];
+} rev_diesel_checkpoint_t;
+bool rev_diesel_checkpoint_valid(const rev_diesel_checkpoint_t *checkpoint);
+bool rev_diesel_checkpoint_export(const rev_diesel_t *m,rev_diesel_checkpoint_t *out);
+bool rev_diesel_checkpoint_restore(rev_diesel_t *m,const rev_diesel_checkpoint_t *checkpoint);
+unsigned rev_diesel_training_cells(const rev_diesel_t *m);
+
 #ifdef __cplusplus
 }
 #endif

@@ -690,6 +690,30 @@ esp_err_t sdlog_init(void)
 }
 
 bool sdlog_ok(void) { return s_ok; }
+rev_diesel_store_result_t sdlog_diesel_load(const rev_diesel_store_key_t *key,rev_diesel_t *model,
+    rev_diesel_store_scratch_t *scratch,uint32_t *generation)
+{
+    char base[REV_DIESEL_PATH_MAX];
+    if(!rev_diesel_store_path(base,sizeof base,SDLOG_DIR,key))return REV_DIESEL_STORE_BLOCKED;
+    if(!s_lock||!s_ok||s_quiesced||SD_QUIET()||
+       xSemaphoreTake(s_lock,pdMS_TO_TICKS(200))!=pdTRUE)return REV_DIESEL_STORE_IO;
+    rev_diesel_store_result_t result=REV_DIESEL_STORE_IO;
+    if(s_ok&&!s_quiesced&&!SD_QUIET())
+        result=rev_diesel_store_load(base,key,model,scratch,generation);
+    xSemaphoreGive(s_lock);return result;
+}
+bool sdlog_diesel_save(const rev_diesel_store_key_t *key,const rev_diesel_t *model,
+    rev_diesel_store_scratch_t *scratch,uint32_t *generation)
+{
+    char base[REV_DIESEL_PATH_MAX];
+    if(!rev_diesel_store_path(base,sizeof base,SDLOG_DIR,key))return false;
+    if(!s_lock||!s_ok||s_quiesced||SD_QUIET()||
+       xSemaphoreTake(s_lock,pdMS_TO_TICKS(200))!=pdTRUE)return false;
+    bool ok=s_ok&&!s_quiesced&&!SD_QUIET()&&
+        rev_diesel_store_save(base,key,model,scratch,generation);
+    xSemaphoreGive(s_lock);return ok;
+}
+
 
 void sdlog_end_drive(void)
 {

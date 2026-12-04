@@ -94,6 +94,21 @@ int elm_reply_data(const char *reply, const char *prefix, size_t expected_bytes,
     return (int)(used-(size_t)pre);
 }
 
+int elm_vehicle_info(const char *reply,uint8_t pid,size_t item_size,
+                     uint8_t *out,size_t cap,unsigned max_items)
+{
+    if(!out||!item_size||item_size>17||!max_items||max_items>4)return -1;
+    if((pid==2&&(item_size!=17||max_items!=1))||
+       (pid==4&&item_size!=16)||(pid==6&&item_size!=4)||
+       (pid!=2&&pid!=4&&pid!=6))return -1;
+    char prefix[5];snprintf(prefix,sizeof prefix,"49%02X",pid);
+    uint8_t b[65];
+    int n=elm_reply_data(reply,prefix,0,b,sizeof b);
+    if(n<=1||!b[0]||b[0]>max_items||(size_t)n!=1+item_size*b[0]||
+       (size_t)n-1>cap)return -1;
+    memcpy(out,b+1,(size_t)n-1);return b[0];
+}
+
 elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void),
                                       const char *header, const char *query,
                                       char *reply, size_t cap, uint32_t timeout_ms, int *received)

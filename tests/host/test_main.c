@@ -116,6 +116,34 @@ static void test_custom_csv(void)
     unlink("/tmp/carmind_test_pids.example.csv");
 }
 
+static void test_vehicle_info(void)
+{
+    uint8_t out[68];
+    memset(out,0xa5,sizeof out);
+    const char *vin="4902015756575A5A5A30305A3030303030303031";
+    CHECK(elm_vehicle_info(vin,2,17,out,sizeof out,1)==1);
+    CHECK(!memcmp(out,"WVWZZZ00Z00000001",17)&&out[17]==0xa5);
+    const char *cal="49040243414C5F544553545F4130303030303143414C5F544553545F42303030303032";
+    CHECK(elm_vehicle_info(cal,4,16,out,sizeof out,4)==2);
+    CHECK(!memcmp(out,"CAL_TEST_A000001CAL_TEST_B000002",32));
+    const char *cvn="490602123456789ABCDEF0";
+    CHECK(elm_vehicle_info(cvn,6,4,out,sizeof out,4)==2);
+    CHECK(!memcmp(out,(uint8_t[]){0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0},8));
+    CHECK(elm_vehicle_info("00B\n0:490602123456\n1:789ABCDEF0",6,4,out,sizeof out,4)==2);
+    uint8_t old[68];memcpy(old,out,sizeof old);
+    const char *bad[]={"490600","49060512345678","4906011234","49060212345678","490601123456789A",
+        "49040112345678","49060112345678\n49060112345678","7F0912","NO DATA","490602123456789ABCDE",
+        "00B\n0:490602123456\n2:789ABCDEF0"};
+    for(size_t j=0;j<sizeof bad/sizeof bad[0];j++){
+        CHECK(elm_vehicle_info(bad[j],6,4,out,sizeof out,4)<0);
+        CHECK(!memcmp(out,old,sizeof out));
+    }
+    CHECK(elm_vehicle_info(cvn,6,4,out,7,4)<0);
+    CHECK(elm_vehicle_info(cvn,6,4,out,sizeof out,1)<0);
+    CHECK(elm_vehicle_info(cvn,6,5,out,sizeof out,4)<0);
+    CHECK(elm_vehicle_info(vin,2,17,out,sizeof out,2)<0);
+}
+
 static void test_elm_reply(void)
 {
     uint8_t bytes[64], old[64];
@@ -1212,6 +1240,7 @@ int main(void)
     test_formula();
     test_custom_csv();
     test_elm_reply();
+    test_vehicle_info();
     test_elm_filter();
     test_crafter_profile();
     test_crafter_regen_profile();

@@ -6,6 +6,7 @@
 #include "sdkconfig.h"
 #include "status.h"
 #include "elm_reply.h"
+#include "rev_diesel_store.h"
 
 #define SDLOG_DIR          CONFIG_SDLOG_MOUNT_POINT "/obd"
 #define SDLOG_SESSIONS_DIR SDLOG_DIR "/sessions"
@@ -48,6 +49,13 @@ void      sdlog_end_drive(void);
 /* Opens a new session if the last drive was ended. Called when the next drive starts without a reboot. */
 void      sdlog_begin_drive(void);
 uint32_t  sdlog_session_id(void);
+/* Diesel state I/O is serialized with the existing logger/unmount/reset lock.
+ * No disk operation in SD quiet mode; bounded lock acquisition. */
+rev_diesel_store_result_t sdlog_diesel_load(const rev_diesel_store_key_t *key,rev_diesel_t *model,
+    rev_diesel_store_scratch_t *scratch,uint32_t *generation);
+bool sdlog_diesel_save(const rev_diesel_store_key_t *key,const rev_diesel_t *model,
+    rev_diesel_store_scratch_t *scratch,uint32_t *generation);
+
 
 /* Append one CSV row built from the current OBD values. */
 void sdlog_write_row(const obd_values_t *v);

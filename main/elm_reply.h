@@ -9,6 +9,10 @@
  * distinct ECU replies. A headers-off reply does not prove sender identity. */
 int elm_reply_data(const char *reply, const char *prefix, size_t expected_bytes,
                    uint8_t *out, size_t capacity);
+/* CAN Mode 09: a count byte and exactly that many fixed-size items.
+ * Reject wrong service, partial/multiple messages and count/length mismatches. */
+int elm_vehicle_info(const char *reply,uint8_t pid,size_t item_size,
+                     uint8_t *out,size_t cap,unsigned max_items);
 #include <stdbool.h>
 
 typedef int (*elm_reply_tx_t)(const char *, char *, size_t, uint32_t);

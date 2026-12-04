@@ -1,5 +1,5 @@
 /* Host tests for CarMind R.E.V (main/rev_learn.c, rev_cal.c, rev_state.c) and the fuel source picker in econ.c.
- * Separate from test_main.c, which needs sys_event. Build and run:  make -C tests/host rev
+ * Separate from test_main.c; includes a host-only event stub. Build and run:  make -C tests/host rev
  * Covers a synthetic car whose fuel head differs from the factory prior, the gate, the reset, persistence with damaged files, plus a double-precision reference solver beside the
  * board's float one. */
 #include <stdio.h>
@@ -11,6 +11,9 @@
 #include <unistd.h>
 #include "rev_learn.h"
 #include "rev_diesel.h"
+#include "rev_diesel_store.h"
+#include "events.h"
+void sys_event(event_level_t level,const char *fmt,...) {(void)level;(void)fmt;}
 #include "rev_torque.h"
 #include "rev_tank.h"
 #include "rev_cal.h"
@@ -821,6 +824,184 @@ static void test_diesel_learner(void)
     CHECK(!rev_diesel_predict(&m,&a,t,&out) && !m.labels); /* new connection */
 }
 
+/* Synthetic identities only; no real-car state or VIN is used. */
+static bool memory_key(rev_diesel_store_key_t *k)
+{
+    const uint8_t vin[]="WVWZZZ00Z00000001";
+    const uint8_t cal[]="CAL_TEST_A000001CAL_TEST_B000002";
+    const uint8_t cvn[8]={0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0};
+    uint8_t supported[32]={0};
+    supported[0x0C/8]|=1u<<(7-0x0C%8);
+    supported[0x5E/8]|=1u<<(7-0x5E%8);
+    return rev_diesel_store_key_make(k,vin,cal,cvn,2,'6',"7E0",4,REV_DIESEL_LABEL_PID,supported,NULL,NULL);
+}
+
+static bool write_bytes(const char *path,const void *data,size_t n)
+{
+    FILE *f=fopen(path,"wb");
+    if(!f)return false;
+    bool ok=fwrite(data,1,n,f)==n;
+    return fclose(f)==0&&ok;
+}
+
+static void test_diesel_store_key(void)
+{
+    rev_diesel_store_key_t key,k,other;
+    CHECK(memory_key(&key)&&rev_diesel_store_key_valid(&key));
+    char p[REV_DIESEL_PATH_MAX],q[REV_DIESEL_PATH_MAX];
+    CHECK(rev_diesel_store_path(p,sizeof p,"/tmp",&key));
+    CHECK(!rev_diesel_store_path(q,8,"/tmp",&key));
+    k=key;k.vin[16]='2';
+    CHECK(rev_diesel_store_key_valid(&k)&&rev_diesel_store_path(q,sizeof q,"/tmp",&k)&&strcmp(p,q));
+    k=key;k.cvns[0]^=1;CHECK(rev_diesel_store_key_valid(&k)&&rev_diesel_store_path(q,sizeof q,"/tmp",&k)&&strcmp(p,q));
+    k=key;k.calids[5]='X';CHECK(rev_diesel_store_key_valid(&k)&&rev_diesel_store_path(q,sizeof q,"/tmp",&k)&&strcmp(p,q));
+    k=key;k.protocol='8';CHECK(rev_diesel_store_key_valid(&k)&&rev_diesel_store_path(q,sizeof q,"/tmp",&k)&&strcmp(p,q));
+    k=key;k.vin[0]='I';CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;memset(k.vin,'0',17);CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;memset(k.cvns,0,4);CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;memset(k.cvns,255,4);CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;k.calids[0]=0;CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;k.count=0;CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;k.count=1;CHECK(!rev_diesel_store_key_valid(&k)); /* hidden second ID */
+    k=key;k.header[2]='8';CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;k.fuel_type=1;CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;k.protocol='7';CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;k.source=REV_DIESEL_LABEL_ECU_PROXY;CHECK(!rev_diesel_store_key_valid(&k));
+    k=key;k.supported[0x5E/8]=0;CHECK(!rev_diesel_store_key_valid(&k));
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n=custom_pids_load("../../examples/crafter-ba5176.diesel-learning.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==3);
+    if(n!=3)return;
+    uint8_t mask[32];memcpy(mask,key.supported,32);mask[0x5E/8]=0;
+    CHECK(rev_diesel_store_key_make(&other,key.vin,key.calids,key.cvns,key.count,'6',"7E0",0,
+            REV_DIESEL_LABEL_ECU_PROXY,mask,&pids[0],&pids[2]));
+    CHECK(rev_diesel_store_key_valid(&other));
+    k=other;k.proxy.formula[0]='A';CHECK(rev_diesel_store_key_valid(&k)&&
+          rev_diesel_store_path(p,sizeof p,"/tmp",&other)&&rev_diesel_store_path(q,sizeof q,"/tmp",&k)&&strcmp(p,q));
+    k=other;k.proxy.reply_header[2]='9';CHECK(!rev_diesel_store_key_valid(&k));
+    k=other;k.proxy.unit[0]='g';CHECK(!rev_diesel_store_key_valid(&k));
+    k=other;k.proxy.reply_pattern[0]='Z';CHECK(!rev_diesel_store_key_valid(&k));
+    k=other;k.request.role=CUSTOM_DIESEL_FUEL_PROXY;CHECK(!rev_diesel_store_key_valid(&k));
+    k=other;memset(k.proxy.cmd,'A',sizeof k.proxy.cmd);CHECK(!rev_diesel_store_key_valid(&k));
+}
+
+static void test_diesel_checkpoint(void)
+{
+    static rev_diesel_t original,restored;
+    static rev_diesel_checkpoint_t saved,bad;
+    rev_diesel_input_t a={REV_DIESEL_FEATURE_STANDARD,2000,44,22};
+    rev_diesel_input_t b={REV_DIESEL_FEATURE_STANDARD,2500,70,55};
+    rev_diesel_init(&original);
+    uint32_t t=0;float estimate=-9;
+    for(unsigned j=0;j<24;j++,t+=2000)
+        CHECK(rev_diesel_observe(&original,&a,REV_DIESEL_LABEL_PID,4,t));
+    for(unsigned j=0;j<7;j++,t+=2000)
+        CHECK(rev_diesel_observe(&original,&b,REV_DIESEL_LABEL_PID,11,t));
+    CHECK(rev_diesel_checkpoint_export(&original,&saved));
+    CHECK(rev_diesel_checkpoint_restore(&restored,&saved));
+    CHECK(restored.labels==31&&restored.accepted==1&&rev_diesel_training_cells(&restored)==2);
+    CHECK(!restored.seen_label&&!restored.latest_label_positive&&rev_diesel_ready_cells(&restored)==0);
+    CHECK(!rev_diesel_predict(&restored,&a,1000000000,&estimate)&&estimate==-9);
+    t=1000000000; /* deliberately unrelated uptime after reboot */
+    for(unsigned j=0;j<8;j++,t+=2000){
+        CHECK(!rev_diesel_predict(&restored,&a,t,&estimate));
+        CHECK(rev_diesel_observe(&restored,&a,REV_DIESEL_LABEL_PID,4,t));
+    }
+    CHECK(rev_diesel_predict(&restored,&a,t,&estimate)&&fabsf(estimate-4)<1e-5);
+    for(unsigned j=0;j<9;j++,t+=2000)CHECK(rev_diesel_observe(&restored,&b,REV_DIESEL_LABEL_PID,11,t));
+    CHECK(!rev_diesel_predict(&restored,&b,t,&estimate));
+    for(unsigned j=0;j<8;j++,t+=2000)CHECK(rev_diesel_observe(&restored,&b,REV_DIESEL_LABEL_PID,11,t));
+    CHECK(rev_diesel_predict(&restored,&b,t,&estimate)&&fabsf(estimate-11)<1e-5);
+    CHECK(restored.labels==56&&restored.accepted==3);
+    CHECK(rev_diesel_checkpoint_restore(&restored,&saved));
+    for(unsigned j=0;j<8;j++)CHECK(rev_diesel_observe(&restored,&a,REV_DIESEL_LABEL_PID,9,j*2000));
+    CHECK(restored.rejected==1&&!rev_diesel_predict(&restored,&a,16000,&estimate));
+    /* Valid CRC is not sufficient: semantic corruption must never load. */
+    bad=saved;bad.cells[0].sum=NAN;CHECK(!rev_diesel_checkpoint_restore(&restored,&bad)&&restored.rejected==1);
+    bad=saved;bad.cells[0].train_n=17;CHECK(!rev_diesel_checkpoint_valid(&bad));
+    bad=saved;bad.cells[0].low[0]=0;CHECK(!rev_diesel_checkpoint_valid(&bad));
+    bad=saved;bad.cells[0].high[1]=100;CHECK(!rev_diesel_checkpoint_valid(&bad));
+    bad=saved;bad.cells[1]=bad.cells[0];CHECK(!rev_diesel_checkpoint_valid(&bad));
+    bad=saved;bad.labels=0;CHECK(!rev_diesel_checkpoint_valid(&bad));
+    bad=saved;bad.source=0;CHECK(!rev_diesel_checkpoint_valid(&bad));
+    bad=saved;bad.cells[63].sum=NAN;CHECK(!rev_diesel_checkpoint_valid(&bad));
+}
+
+static void test_diesel_store(void)
+{
+    char dir[]="/tmp/ocm_diesel_state_XXXXXX";
+    if(!mkdtemp(dir)){CHECK(false);return;}
+    char base[REV_DIESEL_PATH_MAX],a[160],b[160],c[160];
+    rev_diesel_store_key_t key,foreign;
+    CHECK(memory_key(&key));
+    CHECK(rev_diesel_store_path(base,sizeof base,dir,&key));
+    snprintf(a,sizeof a,"%s.a",base);snprintf(b,sizeof b,"%s.b",base);
+    snprintf(c,sizeof c,"%s/legacy.bin",dir);
+    CHECK(write_bytes(c,"LEGACY",6));
+    static rev_diesel_store_scratch_t disk;
+    static rev_diesel_t model,loaded;
+    rev_diesel_init(&model);rev_diesel_init(&loaded);
+    uint32_t generation=0,g=0;
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_EMPTY&&g==0);
+    rev_diesel_input_t in={REV_DIESEL_FEATURE_STANDARD,2000,44,22};
+    for(unsigned j=0;j<24;j++)CHECK(rev_diesel_observe(&model,&in,REV_DIESEL_LABEL_PID,4,j*2000));
+    CHECK(rev_diesel_store_save(base,&key,&model,&disk,&generation)&&generation==1);
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_LOADED&&g==1&&loaded.labels==24);
+    CHECK(rev_diesel_observe(&model,&in,REV_DIESEL_LABEL_PID,4,48000));
+    CHECK(rev_diesel_store_save(base,&key,&model,&disk,&generation)&&generation==2);
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_LOADED&&g==2&&loaded.labels==25);
+    uint32_t stale=1;CHECK(!rev_diesel_store_save(base,&key,&model,&disk,&stale));
+    foreign=key;foreign.cvns[0]^=1;
+    CHECK(rev_diesel_store_load(base,&foreign,&loaded,&disk,&g)==REV_DIESEL_STORE_BLOCKED&&loaded.labels==25&&g==2);
+    CHECK(!rev_diesel_store_save(base,&foreign,&model,&disk,&generation));
+    /* Complete generation 2 fixture. Test every truncation point, including
+       the CRC, against the independently retained generation 1 file. */
+    static uint8_t bytes[sizeof(rev_diesel_store_record_t)+4];
+    FILE *f=fopen(b,"rb");
+    CHECK(f&&fread(bytes,1,sizeof bytes,f)==sizeof bytes&&fgetc(f)==EOF);
+    if(f)fclose(f);
+    unsigned cuts=0;
+    for(size_t n=0;n<sizeof bytes;n++){
+        if(!write_bytes(b,bytes,n))break;
+        g=0;
+        if(rev_diesel_store_load(base,&key,&loaded,&disk,&g)!=REV_DIESEL_STORE_RECOVERED||
+           g!=1||loaded.labels!=24||rev_diesel_ready_cells(&loaded))break;
+        cuts++;
+    }
+    CHECK(cuts==sizeof bytes);
+    CHECK(write_bytes(b,bytes,sizeof bytes));
+    bytes[sizeof bytes-1]^=1;CHECK(write_bytes(b,bytes,sizeof bytes));bytes[sizeof bytes-1]^=1;
+    g=0;CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_RECOVERED&&g==1);
+    CHECK(rev_diesel_store_save(base,&key,&model,&disk,&g)&&g==2);
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_LOADED&&g==2);
+    /* Correct checksum but invalid statistics: use older valid copy. */
+    static rev_diesel_store_record_t r;
+    memcpy(&r,bytes,sizeof r);r.checkpoint.cells[0].sum=NAN;
+    uint32_t crc=rev_crc32(0,&r,sizeof r);
+    memcpy(bytes,&r,sizeof r);memcpy(bytes+sizeof r,&crc,4);
+    CHECK(write_bytes(b,bytes,sizeof bytes));
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_RECOVERED&&g==1);
+    /* Unknown newer format is preserved and blocks writes, even when old
+       format exists. Both damaged slots also fail closed. */
+    memcpy(bytes,"DSLM",4);uint32_t version=99;memcpy(bytes+4,&version,4);
+    CHECK(write_bytes(b,bytes,sizeof bytes));
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_BLOCKED);
+    CHECK(!rev_diesel_store_save(base,&key,&model,&disk,&g));
+    CHECK(write_bytes(a,"bad",3)&&write_bytes(b,"bad",3));
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_BLOCKED);
+    CHECK(!rev_diesel_store_save(base,&key,&model,&disk,&g));
+    /* Interrupted first write: leave the damaged slot alone, use the missing one. */
+    CHECK(unlink(b)==0);g=0;
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_EMPTY);
+    CHECK(rev_diesel_store_save(base,&key,&model,&disk,&g)&&g==1);
+    CHECK(rev_diesel_store_load(base,&key,&loaded,&disk,&g)==REV_DIESEL_STORE_RECOVERED&&g==1&&loaded.labels==25);
+    /* No legacy learner file touched. */
+    char legacy[7]={0};f=fopen(c,"rb");CHECK(f&&fread(legacy,1,6,f)==6&&!strcmp(legacy,"LEGACY"));
+    if(f)fclose(f);
+    unlink(a);unlink(b);unlink(c);rmdir(dir);
+    printf("diesel checkpoint: %u/%zu torn-write offsets recovered from previous generation\n",cuts,sizeof bytes);
+}
+
 int main(void)
 {
     verbose = getenv("REV_VERBOSE") != NULL;
@@ -837,6 +1018,9 @@ int main(void)
     test_picker();
     test_diesel_identity();
     test_diesel_learner();
+    test_diesel_store_key();
+    test_diesel_checkpoint();
+    test_diesel_store();
     test_phys_maf_fault();
     test_torque();
     test_tank_file();

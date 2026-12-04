@@ -53,7 +53,8 @@ static rev_diesel_cell_t *find_cell(rev_diesel_t *m,uint32_t key,uint32_t now,bo
         rev_diesel_cell_t *c=&m->cells[j];
         if(c->key==key)return c;
         if(!c->key && !empty)empty=c;
-        if(c->key && (!old || now-c->last_ms>now-old->last_ms))old=c;
+        if(c->key && (!old || (c->restored && !old->restored) ||
+            (c->restored==old->restored && !c->restored && now-c->last_ms>now-old->last_ms)))old=c;
     }
     if(!create)return NULL;
     rev_diesel_cell_t *c=empty?empty:old;
@@ -102,9 +103,10 @@ bool rev_diesel_observe(rev_diesel_t *m,const rev_diesel_input_t *in,
     }
     m->last_label_ms=now_ms;m->seen_label=true;m->labels++;
     rev_diesel_cell_t *c=find_cell(m,key,now_ms,true);
-    if(!c->train_n || now_ms-c->last_ms>REV_DIESEL_SUPPORT_MS){
+    if(!c->train_n || (!c->restored && now_ms-c->last_ms>REV_DIESEL_SUPPORT_MS)){
         restart(c,key,x,lph,now_ms);return true;
     }
+    c->restored=false;
     if(c->train_n<REV_DIESEL_TRAIN){
         for(unsigned j=0;j<3;j++){
             if(x[j]<c->low[j])c->low[j]=x[j];
@@ -146,7 +148,7 @@ bool rev_diesel_predict(rev_diesel_t *m,const rev_diesel_input_t *in,uint32_t no
     uint32_t key;float x[3];
     if(!m||!lph||!feature(in,&key,x)||!m->seen_label||!m->latest_label_positive)return false;
     rev_diesel_cell_t *c=find_cell(m,key,now_ms,false);
-    if(!c||!c->ready||now_ms-c->last_ms>REV_DIESEL_SUPPORT_MS||
+    if(!c||!c->ready||c->restored||now_ms-c->last_ms>REV_DIESEL_SUPPORT_MS||
        !in_support(c,x)||!(c->mean>0.1f && c->mean<=120))return false;
     *lph=c->mean;m->estimates++;return true;
 }
@@ -155,4 +157,74 @@ unsigned rev_diesel_ready_cells(const rev_diesel_t *m)
     unsigned n=0;
     for(unsigned j=0;j<REV_DIESEL_CELLS;j++)n+=m->cells[j].ready;
     return n;
+}
+
+unsigned rev_diesel_training_cells(const rev_diesel_t *m)
+{
+    unsigned n=0;
+    for(unsigned j=0;j<REV_DIESEL_CELLS;j++)n+=m->cells[j].train_n!=0;
+    return n;
+}
+
+bool rev_diesel_checkpoint_valid(const rev_diesel_checkpoint_t *p)
+{
+    if(!p || (p->source!=REV_DIESEL_LABEL_PID && p->source!=REV_DIESEL_LABEL_ECU_PROXY) ||
+       p->accepted>p->labels || p->rejected>p->labels || p->invalidated>p->labels ||
+       p->source_changes>p->labels)return false;
+    uint32_t n=0;
+    for(unsigned j=0;j<REV_DIESEL_CELLS;j++){
+        const rev_diesel_saved_cell_t *c=&p->cells[j];
+        if(!c->key){
+            if(c->train_n || c->sum!=0)return false;
+            for(unsigned k=0;k<3;k++)if(c->low[k]!=0 || c->high[k]!=0)return false;
+            continue;
+        }
+        if(!c->train_n || c->train_n>REV_DIESEL_TRAIN ||
+           !(c->sum>=0 && c->sum<=120.0f*c->train_n))return false;
+        for(unsigned k=0;k<3;k++)if(!(c->low[k]<=c->high[k]))return false;
+        rev_diesel_feature_t kind=(rev_diesel_feature_t)(c->key>>24);
+        rev_diesel_input_t lo={kind,c->low[0],c->low[1],c->low[2]};
+        rev_diesel_input_t hi={kind,c->high[0],c->high[1],c->high[2]};
+        uint32_t key;float x[3];
+        if(!feature(&lo,&key,x)||key!=c->key||!feature(&hi,&key,x)||key!=c->key)return false;
+        for(unsigned k=0;k<j;k++)if(p->cells[k].key==c->key)return false;
+        n+=c->train_n;
+    }
+    return n<=p->labels;
+}
+
+bool rev_diesel_checkpoint_export(const rev_diesel_t *m,rev_diesel_checkpoint_t *out)
+{
+    if(!m||!out)return false;
+    memset(out,0,sizeof *out);
+    out->source=m->source;out->labels=m->labels;out->accepted=m->accepted;
+    out->rejected=m->rejected;out->invalidated=m->invalidated;out->source_changes=m->source_changes;
+    for(unsigned j=0;j<REV_DIESEL_CELLS;j++){
+        const rev_diesel_cell_t *c=&m->cells[j];
+        if(!c->train_n)continue; /* correlated contradiction invalidated this cell */
+        rev_diesel_saved_cell_t *d=&out->cells[j];
+        d->key=c->key;d->train_n=c->train_n;d->sum=c->sum;
+        memcpy(d->low,c->low,sizeof d->low);memcpy(d->high,c->high,sizeof d->high);
+    }
+    return rev_diesel_checkpoint_valid(out);
+}
+
+bool rev_diesel_checkpoint_restore(rev_diesel_t *m,const rev_diesel_checkpoint_t *p)
+{
+    if(!m || !rev_diesel_checkpoint_valid(p))return false;
+    rev_diesel_init(m);
+    m->source=(rev_diesel_label_t)p->source;m->labels=p->labels;
+    m->accepted=p->accepted;m->rejected=p->rejected;m->invalidated=p->invalidated;
+    m->source_changes=p->source_changes;
+    for(unsigned j=0;j<REV_DIESEL_CELLS;j++){
+        const rev_diesel_saved_cell_t *s=&p->cells[j];
+        if(!s->key)continue;
+        rev_diesel_cell_t *c=&m->cells[j];
+        c->key=s->key;c->train_n=(uint8_t)s->train_n;c->sum=s->sum;c->restored=true;
+        memcpy(c->low,s->low,sizeof c->low);memcpy(c->high,s->high,sizeof c->high);
+        if(c->train_n==REV_DIESEL_TRAIN)c->mean=c->sum/REV_DIESEL_TRAIN;
+        /* ready/check_n/last_ms deliberately zero: a new chronological
+           validation sequence is required even after a clean reboot. */
+    }
+    return true;
 }
