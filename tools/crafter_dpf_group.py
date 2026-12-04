@@ -39,6 +39,53 @@ GROUPS = {67: {3: PRESSURE, 4: PRESSURE_OFFSET},
           75: {3: SOOT}}
 
 
+# Full BA/5176 response layouts traced on both calibration pages.
+# None denotes the exact unavailable cell 25 00 00.
+REPLY_LAYOUT = {
+    67: ((0x05, 0x3C), (0x05, 0x3C), (0x71, 0xFF), (0x71, 0xFF),
+         (0x01, 0x69), (0x27, 0x46), (0x07, 0x64), (0x05, 0x09)),
+    68: ((0x17, 0x65), (0x08, 0x0A), (0x17, 0x65), None, None, None, None, None),
+    70: ((0x10, 0xFF), (0x3E, 0xC3), (0x30, 0x00), (0x30, 0x00), None, None, None, None),
+    73: ((0x13, 0x1B), (0x5C, 0x0A), (0x08, 0x78), (0x17, 0x65), None, None, None, None),
+    75: ((0x05, 0x3C), (0x05, 0x3C), (0x17, 0x65), (0x05, 0x3C), None, None, None, None),
+}
+
+
+def group_request(group):
+    """Describe the statically traced read-only application request. No I/O."""
+    if group not in REPLY_LAYOUT:
+        raise ValueError("group has no BA/5176 candidate definition")
+    return bytes((0x21, group))
+
+
+def decode_response(request, response):
+    """Check a reassembled application-layer KWP request/response pair offline."""
+    if len(request) != 2 or request[0] != 0x21:
+        raise ValueError("expected a two-byte KWP read-by-local-identifier request")
+    group = request[1]
+    if request != group_request(group):
+        raise ValueError("unexpected group request")
+    if len(response) == 3 and response[:2] == bytes((0x7F, 0x21)):
+        raise ValueError(f"negative response to read: 0x{response[2]:02X}")
+    if len(response) != 26 or response[:2] != bytes((0x61, group)):
+        raise ValueError("expected matching positive response 61 <group> plus eight three-byte cells")
+    payload = response[2:]
+    for pos, expected in enumerate(REPLY_LAYOUT[group]):
+        triple = payload[3 * pos:3 * pos + 3]
+        if expected is None:
+            if triple != bytes((0x25, 0, 0)):
+                raise ValueError(f"group {group} field {pos + 1}: expected unavailable placeholder")
+        elif tuple(triple[:2]) != expected:
+            raise ValueError(f"group {group} field {pos + 1}: unexpected full-response format")
+    result = decode_group(group, payload)
+    for pos, expected in enumerate(REPLY_LAYOUT[group]):
+        if expected is None:
+            result["cells"][pos]["status"] = "unavailable"
+    result.update(request_hex=request.hex().upper(), response_hex=response.hex().upper(),
+                  local_identifier_statically_verified=True, full_response_layout_matched=True)
+    return result
+
+
 def ceildiv(n, d):
     return -(-n // d)
 
@@ -102,17 +149,21 @@ def decode_group(group, payload):
                             nominal_step=float(Fraction(10000, f.multiplier) * f.scale))
         cells.append(cell)
     return {"group": group, "ecu": "074906032BA/5176", "vehicle_validated": False,
-            "external_did_verified": False, "regeneration_active": None, "cells": cells}
+            "external_did_verified": False,  # not a service-22 DID
+            "local_identifier_statically_verified": True,
+            "full_response_layout_matched": False,
+            "regeneration_active": None, "cells": cells}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("group", type=int, choices=sorted(GROUPS))
-    parser.add_argument("payload", help="Normalized 12/24 data bytes in hex; no service or DID header")
+    parser.add_argument("payload", help="Normalized 12/24 data bytes, or a full 26-byte reply with --response")
+    parser.add_argument("--response", action="store_true", help="Require the statically traced full application response")
     args = parser.parse_args()
     try:
         payload = bytes.fromhex(args.payload)
-        result = decode_group(args.group, payload)
+        result = decode_response(group_request(args.group), payload) if args.response else decode_group(args.group, payload)
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0
     except ValueError as exc:

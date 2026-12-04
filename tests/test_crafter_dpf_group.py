@@ -108,6 +108,51 @@ class DpfGroupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             dpf.raw_interval(dpf.REGEN_LOCK_COUNT, 0)
 
+    def test_full_response_all_five_groups(self):
+        for group, layout in dpf.REPLY_LAYOUT.items():
+            body = b"".join(bytes((0x25, 0, 0)) if cell is None else bytes((*cell, 42))
+                            for cell in layout)
+            request = dpf.group_request(group)
+            self.assertEqual(request, bytes((0x21, group)))
+            result = dpf.decode_response(request, bytes((0x61, group)) + body)
+            self.assertTrue(result["local_identifier_statically_verified"])
+            self.assertTrue(result["full_response_layout_matched"])
+            self.assertFalse(result["vehicle_validated"])
+            self.assertEqual(len(result["cells"]), 8)
+            self.assertIsNone(result["regeneration_active"])
+            for index, cell in enumerate(layout):
+                if cell is None:
+                    self.assertEqual(result["cells"][index]["status"], "unavailable")
+        result = dpf.decode_response(bytes.fromhex("2143"),
+                   bytes.fromhex("6143 053C00 053C00 71FF81 71FF7F 016900 274600 076400 050900"))
+        self.assertEqual(result["cells"][4]["status"], "unmapped")
+        self.assertEqual(result["cells"][4]["raw_hex"], "016900")
+
+    def test_full_response_rejects_mismatch_and_negative(self):
+        request = bytes.fromhex("2144")
+        response = bytes.fromhex("6144 17657F 080A50 176530 " + "250000 " * 5)
+        for candidate in (response[:-1], response + b"\x00",
+                          bytes((0x62, 0x44)) + response[2:],
+                          bytes((0x61, 0x49)) + response[2:],
+                          response[:2] + bytes.fromhex("17647F") + response[5:],
+                          response[:-3] + bytes.fromhex("250001"),
+                          bytes.fromhex("7F2111"), bytes.fromhex("7F2178")):
+            with self.assertRaises(ValueError):
+                dpf.decode_response(request, candidate)
+        for candidate in (bytes.fromhex("2244"), bytes.fromhex("21"),
+                          bytes.fromhex("214400"), bytes.fromhex("2145")):
+            with self.assertRaises(ValueError):
+                dpf.decode_response(candidate, response)
+
+    def test_full_response_checks_unmapped_format(self):
+        request = bytes.fromhex("2143")
+        response = bytes.fromhex("6143 053C00 053C00 71FF81 71FF7F 016900 274600 076400 050900")
+        self.assertTrue(dpf.decode_response(request, response)["full_response_layout_matched"])
+        changed = bytearray(response)
+        changed[14] = 0x25
+        with self.assertRaises(ValueError):
+            dpf.decode_response(request, changed)
+
     def test_cli(self):
         p = subprocess.run([sys.executable, str(SCRIPT), "68", "17657F080A50250000250000"],
                            capture_output=True, text=True)
@@ -116,6 +161,11 @@ class DpfGroupTest(unittest.TestCase):
         p = subprocess.run([sys.executable, str(SCRIPT), "68", "zz"],
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
+        p = subprocess.run([sys.executable, str(SCRIPT), "68",
+                            "6144 17657F 080A50 176530 " + "250000 " * 5, "--response"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(json.loads(p.stdout)["full_response_layout_matched"])
 
 
 if __name__ == "__main__":

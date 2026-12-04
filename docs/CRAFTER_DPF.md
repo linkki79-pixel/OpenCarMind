@@ -2,7 +2,17 @@
 
 The following group-cell mappings were independently traced in two Crafter ECU images, then checked against the original BA/5176 group and conversion tables. Both BA calibration pages give the same mappings for these fields. Volkswagen's Crafter 2006 maintenance guide (December 2014, section on ash mass, printed p. 45) independently identifies group 68 as the ash-mass measuring block.
 
-This is static evidence, not a recorded vehicle response. The external diagnostic identifier, session, addressing and complete reply framing have not been established. There is no active diagnostic client or enabled firmware profile.
+This is static evidence, not a recorded vehicle response. The original BA/5176 service-dispatch tables establish the KWP2000 ReadDataByLocalIdentifier (0x21) application request, with the measuring group number as its one-byte local identifier. The positive response uses 0x61 and echoes the group. The expected application-layer response is 26 bytes, with eight three-byte cells. Transport framing, CAN addressing, session requirements and real-vehicle compatibility remain unverified. There is no active diagnostic client or enabled firmware profile.
+
+| Group (decimal) | Read-only application request (hex) | Positive reply prefix (hex) |
+| --- | --- | --- |
+| 67 | 21 43 | 61 43 |
+| 68 | 21 44 | 61 44 |
+| 70 | 21 46 | 61 46 |
+| 73 | 21 49 | 61 49 |
+| 75 | 21 4B | 61 4B |
+
+These are application messages, not CAN frames. Do not use the separately identified service-22 response routine to infer a two-byte DID for these measuring groups. For generic KWP measuring-block framing, see [CANExplorer's description](https://akj7.github.io/CANExplorer/user-guide/kwp2000-tp20/); the BA/5176-specific layout comes from the static audit, not a claim that the Crafter uses VW TP2.0.
 
 | Group (decimal) | Cell | Candidate signal | Format/parameter (hex) | Nominal quantization |
 | --- | ---: | --- | --- | --- |
@@ -21,6 +31,14 @@ This is static evidence, not a recorded vehicle response. The external diagnosti
 | 75 | 3 | Maximum soot-load ratio | 17 65 | 100/255 percentage points |
 
 The maximum soot-load ratio is not a soot mass in grams. The distance and time candidates are coarse counters. In particular, they are not enough to determine the exact end time of a regeneration. Neither these values nor a DPF warning flag establish whether active regeneration is happening. The fuel-volume accumulator is integrated from an ECU fuel-consumption variable and reset by a DPF counter-reset condition. It is not a measurement of additional fuel caused by regeneration, and the precise reset event has not yet been established. The cumulative timer is not necessarily the duration of a current or completed regeneration. Raw status/counter bytes have no inferred flag semantics.
+
+## Decode a full application-layer response
+
+~~~sh
+python3 tools/crafter_dpf_group.py 68 "6144 17657F 080A50 176530 250000 250000 250000 250000 250000" --response
+~~~
+
+This is a synthetic response, not a vehicle recording. Full-response mode checks the 26-byte length, positive service, echoed local identifier and all eight cell signatures. It also checks the exact unavailable placeholders and retains unidentified populated cells as raw values. Group 67 has four populated supplementary cells; the other listed groups have unavailable supplementary cells. Negative responses, mismatched replies and truncated replies are rejected. The result remains marked as not vehicle-validated, even if its layout matches.
 
 ## Decode normalized recorded cells
 
