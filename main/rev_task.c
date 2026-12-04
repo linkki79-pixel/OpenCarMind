@@ -423,7 +423,10 @@ void rev_row(const obd_values_t *row, int64_t now_ms, fuel_src_t src, float raw_
     }
     /* scored at the stoichiometric ratio: the label's own rows carry the commanded ratio, so fuel-cut seconds count against
        physics a little; that is the same error the estimate would make on screen with a stale ratio */
-    if (phys) { in.phys_ok = true; in.phys_lph = econ_maf_lph(maf_mean_est, false, 0, OBD_HAS(row, F_fuel_type) ? (int)row->f[F_fuel_type] : 0); }
+    if (phys) {
+        in.phys_lph = econ_maf_lph(maf_mean_est, false, 0, OBD_HAS(row, F_fuel_type) ? (int)row->f[F_fuel_type] : 0);
+        in.phys_ok = in.phys_lph >= 0;
+    }
 #endif
     ml_set_rev_inputs(&in);
 }

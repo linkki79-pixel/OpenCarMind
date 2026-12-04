@@ -294,6 +294,8 @@ Values straight from the car, with no model in between.
 
 Fuel use now and for this drive, and how your fill-ups correct it.
 
+For a known diesel, airflow without a usable commanded ratio is not used to calculate fuel use or train the learner. The available model estimates have not been validated on diesel cars.
+
 - **Source tag:** top right: where the fuel figure comes from. NO SOURCE means there is none yet.
 - **Fuel rate now:** fuel use in L/h
 - **Use now:** the same figure as economy, in L/100 km

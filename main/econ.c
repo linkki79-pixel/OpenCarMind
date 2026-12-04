@@ -55,7 +55,10 @@ float econ_fuel_pick(const econ_in_t *in, fuel_src_t *src)
     fuel_src_t dummy;
     if (!src) src = &dummy;
     if (in->rate_ok && in->rate_lph >= 0 && in->rate_lph < 3213) { *src = FUEL_PID; return in->rate_lph; }
-    if (maf_valid(in->maf_ok, in->maf_gps)) { *src = FUEL_MAF; return econ_maf_lph(in->maf_gps, in->lambda_ok, in->lambda, in->fuel_type); }
+    if (maf_valid(in->maf_ok, in->maf_gps)) {
+        float maf = econ_maf_lph(in->maf_gps, in->lambda_ok, in->lambda, in->fuel_type);
+        if (maf >= 0) { *src = FUEL_MAF; return maf; }
+    }
     float phys = maf_valid(in->phys_ok, in->phys_maf_gps) ? econ_maf_lph(in->phys_maf_gps, in->lambda_ok, in->lambda, in->fuel_type) : -1;
     bool phys_ok = est_valid(phys >= 0, phys);
     bool learned_ok = est_valid(in->learned_ok, in->learned_lph), model_ok = est_valid(in->model_ok, in->model_lph);
@@ -83,9 +86,15 @@ float econ_maf_lph(float maf_gps, bool lambda_ok, float lambda, int fuel_type)
     float afr = diesel ? 14.5f : 14.7f;                                      /* stoichiometric air-fuel ratio by mass */
     float density = diesel ? 832.0f : 745.0f;                                /* g/L */
     float lam = 1.0f;
-    if (lambda_ok) {
-        if (lambda <= 0.05f) return 0;                                       /* commanded 0: decel fuel cut */
-        if (lambda >= 0.5f && lambda <= (diesel ? 8.0f : 2.0f)) lam = lambda;   /* diesels run lean: 3 to 6 at light load */
+    if (diesel) {
+        /* Airflow alone cannot determine diesel fuel flow; do not train on a stoichiometric guess. */
+        if (!lambda_ok || !(lambda >= 0 && lambda <= 8.0f)) return -1;
+        if (lambda <= 0.05f) return 0;                                      /* commanded fuel cut */
+        if (lambda < 0.5f) return -1;
+        lam = lambda;
+    } else if (lambda_ok) {
+        if (lambda <= 0.05f) return 0;
+        if (lambda >= 0.5f && lambda <= 2.0f) lam = lambda;
     }
     return maf_gps / (afr * lam) * 3600.0f / density;
 }

@@ -3,6 +3,7 @@
  * Fuel rate comes from PID 0x5E when the car reports it. Otherwise it is worked out from the mass air flow (PID 0x10):
  *   fuel (g/s) = MAF / (AFR_stoich * lambda),   L/h = g/s * 3600 / density
  * with lambda the commanded equivalence ratio (PID 0x44) when present. A commanded ratio of 0 is decel fuel cut (no fuel).
+ * For a known diesel, a usable ratio is required for the airflow-based calculation.
  * Economy is distance over fuel: km/L, mpg (US gallon) or mpg (imperial gallon). */
 #pragma once
 #include <stdbool.h>
@@ -31,7 +32,7 @@ bool econ_src_is_estimate(fuel_src_t s);
    model_lph is the on-board model's estimate (an estimate, not a measurement), used only when the car gives neither. */
 float econ_fuel_lph(bool rate_ok, float rate_lph, bool maf_ok, float maf_gps, bool lambda_ok, float lambda, int fuel_type,
                     bool model_ok, float model_lph, fuel_src_t *src);
-/* Fuel L/h from an airflow in g/s, with the commanded ratio when known (0 = decel fuel cut) and the fuel type: the MAF formula. */
+/* Fuel L/h from airflow in g/s and the commanded ratio (0 = decel fuel cut). Returns -1 for diesel without a usable ratio. */
 float econ_maf_lph(float maf_gps, bool lambda_ok, float lambda, int fuel_type);
 
 /* Everything econ_fuel_pick() may choose from. Car PID first, then MAF, then the estimates: `prefer` (FUEL_PHYS, FUEL_LEARNED or

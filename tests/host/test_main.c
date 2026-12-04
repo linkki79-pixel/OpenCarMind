@@ -332,11 +332,27 @@ static void test_econ(void)
     CHECK(near(econ_fuel_lph(false, 0, true, 4.44f, true, 7.0f, 1, false, 0, &src), 1.4595, 0.001));   /* nonsense ratio: 1.0 */
     /* diesels run lean: a commanded 3.0 is real, so 14.5 g/s of air at lambda 3 is 1/3 g/s of fuel: 1/3*3600/832 L/h */
     CHECK(near(econ_fuel_lph(false, 0, true, 14.5f, true, 3.0f, 4, false, 0, &src), 3600.0 / 832.0 / 3.0, 0.001) && src == FUEL_MAF);
-    CHECK(near(econ_fuel_lph(false, 0, true, 14.5f, true, 9.0f, 4, false, 0, &src), 3600.0 / 832.0, 0.001));   /* past 8: 1.0 */
+    CHECK(econ_fuel_lph(false, 0, true, 14.5f, true, 9.0f, 4, false, 0, &src) < 0 && src == FUEL_NONE);   /* invalid diesel ratio */
     CHECK(near(econ_fuel_lph(false, 0, true, 14.7f, true, 3.0f, 1, false, 0, &src), 3600.0 / 745.0, 0.001));   /* petrol at 3: 1.0 */
     /* a stale fuel cut is passed as lambda unknown by the caller: stoichiometric, not zero */
     CHECK(near(econ_fuel_lph(false, 0, true, 14.7f, false, 0.0f, 1, false, 0, &src), 3600.0 / 745.0, 0.001));
-    CHECK(near(econ_fuel_lph(false, 0, true, 10.0f, false, 0, 4, false, 0, &src), 10.0 / 14.5 * 3600 / 832, 0.001));  /* diesel */
+    /* Diesel airflow alone cannot determine fuel mass. Never make a stoichiometric training label. */
+    const int diesel_types[] = {4, 19, 23};
+    for (size_t i = 0; i < sizeof diesel_types / sizeof *diesel_types; i++) {
+        int fuel = diesel_types[i];
+        CHECK(econ_maf_lph(10.0f, false, 0, fuel) < 0);
+        CHECK(econ_fuel_lph(false, 0, true, 10.0f, false, 0, fuel, false, 0, &src) < 0 && src == FUEL_NONE);
+        CHECK(econ_fuel_lph(false, 0, true, 10.0f, true, 0.2f, fuel, false, 0, &src) < 0 && src == FUEL_NONE);
+        CHECK(econ_fuel_lph(false, 0, true, 10.0f, true, -1.0f, fuel, false, 0, &src) < 0 && src == FUEL_NONE);
+        CHECK(econ_fuel_lph(false, 0, true, 10.0f, true, 0.0f, fuel, false, 0, &src) == 0 && src == FUEL_MAF);
+        CHECK(econ_fuel_lph(true, 2.5f, true, 10.0f, false, 0, fuel, true, 3.0f, &src) == 2.5f && src == FUEL_PID);
+        CHECK(econ_fuel_lph(false, 0, true, 10.0f, false, 0, fuel, true, 3.0f, &src) == 3.0f && src == FUEL_MODEL);
+        econ_in_t diesel_in = {.fuel_type = fuel, .phys_ok = true, .phys_maf_gps = 10.0f, .learned_ok = true,
+                               .learned_lph = 2.0f, .prefer = FUEL_PHYS};
+        CHECK(econ_fuel_pick(&diesel_in, &src) == 2.0f && src == FUEL_LEARNED);
+        diesel_in.learned_ok = false;
+        CHECK(econ_fuel_pick(&diesel_in, &src) < 0 && src == FUEL_NONE);
+    }
     CHECK(near(econ_fuel_lph(false, 0, false, 0, false, 0, 0, true, 1.3f, &src), 1.3, 1e-6) && src == FUEL_MODEL);
     CHECK(econ_fuel_lph(false, 0, false, 0, false, 0, 0, false, 0, &src) < 0 && src == FUEL_NONE);   /* old car, no MAF */
     CHECK(econ_fuel_lph(true, -1, false, 0, false, 0, 0, false, 0, &src) < 0 && src == FUEL_NONE);

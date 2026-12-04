@@ -266,7 +266,7 @@ Enter each fill-up on the desktop app's Fuel page. The app sends them to the boa
 
 The board learns your tank size from the fuel used against the drop in the fuel level. This works with either model.
 
-When the car reports neither a fuel rate nor airflow, the board uses whichever estimate has been most accurate on your car so far, and shows it in amber.
+When neither a fuel-rate reading nor usable airflow-based fuel calculation is available, the board uses an available estimate and shows it in amber. For a known diesel, airflow without a usable commanded ratio is not enough to calculate fuel use and is not used as a training label. The shipped models have not been validated on diesel cars.
 
 <a id="faults"></a>
 
