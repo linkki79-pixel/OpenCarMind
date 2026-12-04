@@ -45,3 +45,33 @@ The report shows frame cadence, usable-frame fraction, coverage, signed bias, MA
 A zero exit code means both signals had at least one match, not that the scale is correct. Exit 1 means missing matches; exit 2 means invalid input. Repeat the comparison on independent drives and operating conditions, including idle, steady load, fuel cut and naturally occurring regeneration if independently identified. No regeneration is triggered by these tools. Record the ECU software identity, bus, clock alignment and measurement source with the result.
 
 The tests use synthetic logs. Without real, independent measurements the physical fuel scale remains a candidate.
+
+## Engine diagnostic cross-check (BA/5176)
+
+Static analysis of the original ECU group tables, matching measurement metadata in the 383309 reference and homologous code writers identifies the following ordinary KWP ReadDataByLocalIdentifier fields. All listed mappings agree on both BA calibration pages. The existing physical 7E0/7E8 ISO-TP route applies statically; real adapter/session behavior remains untested.
+
+| Group (decimal) | Cell | Request (hex) | Candidate signal | Format/parameter | BA internal quantization |
+| --- | ---: | --- | --- | --- | --- |
+| 1 | 1 | 21 01 | Engine average speed | 01 69 | 10000/480 rpm |
+| 1 | 2 | 21 01 | Injection quantity request | 27 46 | 100/370 mg/cycle |
+| 15 | 1 | 21 0F | Engine average speed | 01 69 | 10000/480 rpm |
+| 15 | 3 | 21 0F | ECU-calculated fuel volume rate | 23 14 | 100/510 L/h |
+| 67 | 6 | 21 43 | Injection quantity request (same cell as 1.2) | 27 46 | 100/370 mg/cycle |
+
+Group 15.3 points to the exact same ECU variable used by CAN 0x608. Both encodings are modeled separately. The diagnostic field is a single code with 0.196078... L/h steps, whereas the valid CAN encoding retains the internal 0.01 L/h candidate resolution. Generic VAG tables describe format 23 as A*B/100 L/h and 27 as A*B/256 mg/stroke ([PyVCDS formula table](https://github.com/baconwaifu/PyVCDS/blob/master/vw.py)); these conventional display approximations differ slightly from the traced BA integer encoders. The offline decoder uses the latter with the reference metadata scale, not a generic table copied into the Crafter profile. The raw zero code is a quantization bin, not proof of exactly zero fuel or engine speed. Upper clipping leaves the upper bound unknown.
+
+Group 1.2 is the InjCtl_qSetUnBal injection request, not an independently measured sum of all delivered injections. Its value is copied into the fuel-calculation input. Do not configure it as the optional total injection fuel-estimation input. Group 15.2 and 15.4 have different sources and format 34; their precise physical interpretation is intentionally left unmapped rather than borrowing a generic group-15 description. No torque/gearbox mappings have been added in this step.
+
+The separate [engine profile](../examples/crafter-ba5176.engine.custom_pids.example.csv) uses three existing custom slots (two distinct grouped read requests) for candidate display values. It verifies all eight cell signatures and rejects upper-clipped selected values. The scalar formulas use bin centres and are coarse estimates; ordinary OBD speed and fuel sources are unchanged. No profile is automatically loaded or used as a model-training label. The remaining five display slots may be filled with individually verified, compatible rows. Preserve the existing configuration and independently check the ECU identity and measurements before enabling.
+
+## Simulated ECU replies without hardware
+
+Run the deterministic host-only simulator:
+
+~~~sh
+python3 tools/crafter_engine_sim.py --rpm 2000 --injection-cmg 1000 --fuel-clph 361
+~~~
+
+Inputs are explicit synthetic values (centi-mg/cycle, centi-L/h), not a physical engine model. The simulator encodes known group 1 and 15 fields with the traced integer encoder and fills other populated fields with synthetic zero bytes. It emits complete application replies and ELM numbered segments, plus an offline decode and a same-source diagnostic/CAN encoding check. The latter requires a coincident raw sample and tests exact representability, not physical accuracy. The CAN signal and diagnostic value are not independent reference measurements. The host C tests exercise the production filter transaction helper, strict framing parser and configured formula/pattern decoding with synthetic normal, idle, fuel-cut and loaded cases, as well as wrong group/scale, clipping, truncated reply, negative reply, timeout and filter-restoration failure. This does not emulate BLE timing, adapter firmware, the full ESP32 task or actual CAN electrical behavior.
+
+All nonnegative signed-16-bit fuel input codes (32768) are checked for consistency of the diagnostic and CAN integer encodings, excluding saturation from exact comparisons. Independent physical data remain required for calibration/learning. No hardware connection, transmission or firmware installation is necessary for these host tests.

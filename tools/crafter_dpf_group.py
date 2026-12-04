@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline BA/5176 DPF group-cell decoder. No CAN sockets or diagnostic requests."""
+"""Offline BA/5176 engine and DPF group-cell decoder. No CAN sockets or diagnostic requests."""
 import argparse
 import json
 import sys
@@ -45,7 +45,13 @@ PRE_DPF = Field("pre_dpf_temperature_candidate", 5,60,167,54,Fraction(1),"C",Tru
 POST_DPF = Field("post_dpf_temperature_candidate", 5,60,167,54,Fraction(1),"C",True,
                  temperature_display=True)
 
-GROUPS = {67: {1: PRE_TURBO, 2: PRE_DPF_MODEL, 3: PRESSURE, 4: PRESSURE_OFFSET},
+ENGINE_RPM = Field("engine_average_rpm", 1,105,480,0,Fraction(1),"rpm")
+INJECTION_REQUEST = Field("injection_quantity_request", 0x27,70,370,0,Fraction(1,100),"mg/cyc")
+ECU_FUEL = Field("ecu_calculated_fuel_rate", 0x23,20,510,0,Fraction(1,100),"L/h")
+
+GROUPS = {1: {1: ENGINE_RPM, 2: INJECTION_REQUEST},
+          15: {1: ENGINE_RPM, 3: ECU_FUEL},
+          67: {1: PRE_TURBO, 2: PRE_DPF_MODEL, 3: PRESSURE, 4: PRESSURE_OFFSET, 6: INJECTION_REQUEST},
           68: {1: SOOT, 2: ASH, 3: ASH_LEARNED},
           69: dict(enumerate(EGT_BYTES,1)),
           70: {1: EGT_BYTES[3], 2: REGEN_TIMER, 3: REGEN_LOCK_COUNT, 4: COUNTER_RESET},
@@ -56,6 +62,8 @@ GROUPS = {67: {1: PRE_TURBO, 2: PRE_DPF_MODEL, 3: PRESSURE, 4: PRESSURE_OFFSET},
 # Full BA/5176 response layouts traced on both calibration pages.
 # None denotes the exact unavailable cell 25 00 00.
 REPLY_LAYOUT = {
+    1: ((1,105),(0x27,70),(0x64,69),(5,9),(0x31,200),(0x12,255),(0x12,255),(0x21,255)),
+    15: ((1,105),(0x34,122),(0x23,20),(0x34,122),None,None,None,None),
     67: ((0x05, 0x3C), (0x05, 0x3C), (0x71, 0xFF), (0x71, 0xFF),
          (0x01, 0x69), (0x27, 0x46), (0x07, 0x64), (0x05, 0x09)),
     68: ((0x17, 0x65), (0x08, 0x0A), (0x17, 0x65), None, None, None, None, None),

@@ -1,0 +1,8 @@
+# EXPERIMENTAL, BA/5176 only, NOT vehicle-validated or automatically loaded.
+# Three display estimates from two read-only requests. Add other verified rows only within eight-slot limit.
+# Injection is a request, NOT verified total mass. DieselCylinders deliberately blank. No learning source.
+# Midpoint estimates; even zero-coded values represent bins. Verify ECU identity and independent values.
+ModePID,Description,Min,Max,Units,Formula,Header,DieselCylinders,ReplyBytes,ReplyPattern,ReplyHeader
+210F,ECU fuel est,0,50,L/h,(I+0.5)*100/510,7E0,,26,0169??347A??2314**347A??250000250000250000250000,7E8
+210F,ECU rpm est,0,5300,rpm,(C+0.5)*10000/480,7E0,,26,0169**347A??2314??347A??250000250000250000250000,7E8
+2101,Inj req est,0,69,mg/cyc,(F+0.5)*100/370,7E0,,26,0169??2746**6445??0509??31C8??12FF??12FF??21FF??,7E8

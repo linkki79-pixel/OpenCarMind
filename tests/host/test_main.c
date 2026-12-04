@@ -404,6 +404,83 @@ static void test_crafter_capture_profile(void)
     CHECK(elm_capture_line(buf,sizeof buf,100,150,"2145","7E0","7E8",ELM_CAPTURE_FRAMING_OK,maximum)<0);
 }
 
+/* Host-only simulated ELM/ECU: construct the independent wire encodings
+   from fixed integer internal values. No real adapter or CAN device. */
+static void engine_sim_reply(char *out, size_t cap, uint8_t group, unsigned rpm,
+                             unsigned injection_cmg, unsigned fuel_clph, bool segmented)
+{
+    uint8_t b[26]={0x61,group};
+    const uint8_t g1[24]={1,105,0,39,70,0,100,69,0,5,9,0,49,200,0,18,255,0,18,255,0,33,255,0};
+    const uint8_t g15[24]={1,105,0,52,122,0,35,20,0,52,122,0,37,0,0,37,0,0,37,0,0,37,0,0};
+    memcpy(b+2,group==1?g1:g15,24);
+    unsigned q=rpm*480u/10000u;
+    b[4]=(uint8_t)(q>255?255:q);
+    q=group==1?injection_cmg*370u/10000u:fuel_clph*510u/10000u;
+    b[group==1?7:10]=(uint8_t)(q>255?255:q);
+    size_t pos=0;
+    if(segmented) pos+=(size_t)snprintf(out+pos,cap-pos,"01A\n0:");
+    for(size_t j=0;j<sizeof b;j++){
+        if(segmented && (j==6||j==13||j==20))
+            pos+=(size_t)snprintf(out+pos,cap-pos,"\n%u:",(unsigned)(j==6?1:j==13?2:3));
+        pos+=(size_t)snprintf(out+pos,cap-pos,segmented?" %02X":"%02X",b[j]);
+        if(pos>=cap){CHECK(false);return;}
+    }
+}
+
+static void test_crafter_engine_sim(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n=custom_pids_load("../../examples/crafter-ba5176.engine.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==3);
+    if(n!=3)return;
+    for(size_t j=0;j<n;j++){
+        CHECK(pids[j].reply_bytes==26 && !pids[j].diesel_cylinders && !pids[j].reply_capture);
+        CHECK(custom_pid_query_mask(pids,n,j)==(j<2?3:4));
+        CHECK(!strcmp(pids[j].header,"7E0") && !strcmp(pids[j].reply_header,"7E8"));
+    }
+    char simulated[256],reply[256];
+    uint8_t body[24];float fuel,rpm,request;int len;
+    const unsigned samples[][3]={{800,500,72},{2000,1000,361},{3000,3500,2000},{1800,0,0}};
+    for(size_t j=0;j<sizeof samples/sizeof samples[0];j++){
+        unsigned r=samples[j][0],q=samples[j][1],f=samples[j][2];
+        engine_sim_reply(simulated,sizeof simulated,15,r,q,f,(j&1)!=0);
+        filter_plan("OK",simulated,"OK",true,-1);
+        filter_cmds[1]="210F";
+        CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
+        CHECK(filter_calls==3);
+        CHECK(elm_reply_data(reply,"610F",26,body,sizeof body)==24);
+        CHECK(custom_pid_decode(&pids[0],body,24,&fuel) && fabsf(fuel-f*0.01f)<=0.101f);
+        CHECK(custom_pid_decode(&pids[1],body,24,&rpm) && fabsf(rpm-r)<=10.5f);
+        engine_sim_reply(simulated,sizeof simulated,1,r,q,f,(j&1)==0);
+        filter_plan("OK",simulated,"OK",true,-1);
+        filter_cmds[1]="2101";
+        CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2101",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
+        CHECK(elm_reply_data(reply,"6101",26,body,sizeof body)==24);
+        CHECK(custom_pid_decode(&pids[2],body,24,&request) && fabsf(request-q*0.01f)<=0.137f);
+        /* These are display candidates, not an enabled injection fuel input. */
+        CHECK(custom_pid_injection_index(pids,n)==-1);
+    }
+    engine_sim_reply(simulated,sizeof simulated,15,2000,1000,361,false);
+    CHECK(elm_reply_data(simulated,"610F",26,body,sizeof body)==24);
+    CHECK(elm_reply_data(simulated,"6101",26,body,sizeof body)<0);
+    body[7]=0x15; /* wrong scale parameter of fuel field */
+    CHECK(!custom_pid_decode(&pids[0],body,24,&fuel));
+    CHECK(!custom_pid_decode(&pids[1],body,24,&rpm));
+    engine_sim_reply(simulated,sizeof simulated,15,2000,1000,6000,true);
+    CHECK(elm_reply_data(simulated,"610F",26,body,sizeof body)==24);
+    CHECK(!custom_pid_decode(&pids[0],body,24,&fuel));
+    CHECK(custom_pid_decode(&pids[1],body,24,&rpm));
+    simulated[strlen(simulated)-1]=0;
+    CHECK(elm_reply_data(simulated,"610F",26,body,sizeof body)<0);
+    filter_plan("OK","7F2111","OK",true,-1); filter_cmds[1]="210F";
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_OK);
+    CHECK(elm_reply_data(reply,"610F",26,body,sizeof body)<0);
+    filter_plan("OK",NULL,"OK",true,-1); filter_cmds[1]="210F";
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_READ_FAILED);
+    filter_plan("OK",simulated,"?",true,-1); filter_cmds[1]="210F";
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_REINIT);
+}
+
 static void test_dtc_decode(void)
 {
     const uint8_t raw[] = {0x03, 0x00, 0x01, 0x71, 0x42, 0x02, 0xC1, 0x23, 0x00, 0x00};
@@ -981,6 +1058,7 @@ int main(void)
     test_crafter_regen_profile();
     test_crafter_thermal_profile();
     test_crafter_capture_profile();
+    test_crafter_engine_sim();
     test_dtc_decode();
     test_fault_engine();
     test_ecu_select();
