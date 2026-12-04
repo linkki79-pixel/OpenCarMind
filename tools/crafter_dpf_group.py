@@ -225,6 +225,11 @@ def decode_group(group, payload):
             "other_low_bits": low & 0xFC if low is not None else None,
             "interpretation": "static_control_state_not_physical_regeneration",
         }
+    if group == 70:
+        reset=cells[3].get("code")
+        result["counter_reset_evidence"]={
+            "raw":reset,"request_bit":bool(reset & 1) if reset is not None else None,
+            "interpretation":"static_counter_reset_request_not_regeneration_completion"}
     return result
 
 

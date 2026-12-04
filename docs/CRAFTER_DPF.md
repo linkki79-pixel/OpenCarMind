@@ -38,7 +38,7 @@ These are application messages, not CAN frames. Do not use the separately identi
 | 75 | 3 | Maximum soot-load ratio | 17 65 | 100/255 percentage points |
 | 75 | 4 | Post-DPF temperature candidate | 05 3C | 6 °C display step |
 
-The maximum soot-load ratio is not a soot mass in grams. The distance and time candidates are coarse counters. In particular, they are not enough to determine the exact end time of a regeneration. Neither these values nor a DPF warning flag establish whether active regeneration is happening. The fuel-volume accumulator is integrated from an ECU fuel-consumption variable and reset by a DPF counter-reset condition. It is not a measurement of additional fuel caused by regeneration, and the precise reset event has not yet been established. The cumulative timer is not necessarily the duration of a current or completed regeneration. The lock-counter and reset-status bytes have no inferred flag semantics.
+The maximum soot-load ratio is not a soot mass in grams. The distance and time candidates are coarse counters. In particular, they are not enough to determine the exact end time of a regeneration. Neither these values nor a DPF warning flag establish whether active regeneration is happening. The fuel-volume accumulator is integrated from an ECU fuel-consumption variable and reset by a DPF counter-reset condition. It is not a measurement of additional fuel caused by regeneration, and the precise reset event has not yet been established. The cumulative timer is not necessarily the duration of a current or completed regeneration. The lock-counter byte remains raw. The follow-up static trace identifies bit 0 of the reset-status byte as a counter-reset request (see below); other reset bits are not interpreted.
 
 ## Regeneration control status
 
@@ -53,6 +53,12 @@ python3 tools/crafter_dpf_group.py 69 "6145 10FF80 10FF00 10FF02 10FF01 250000 2
 ~~~
 
 This synthetic response has control word 80000201, low thermal mask 1 and shifted thermal mask 2. It is not a recorded vehicle state.
+
+### Counter-reset evidence
+
+A subsequent hash-checked BA/5176 code and descriptor trace verifies group 70 cell 4 as the raw PFlt_stCntRes byte on both calibration pages. Its bit 0 selects the branch that zeros the fuel accumulator and saves the current time/distance counter baselines. This establishes the software's reset-request semantics, not that regeneration completed successfully. Multiple internal conditions can request the reset. The original regeneration-monitor output and internal stage variable have no matching configured measurement descriptors. Consequently the direct internal stage is still unavailable through the verified ordinary group path.
+
+The decoder exposes `counter_reset_evidence.raw` and `request_bit` separately. A value of FF is a valid status byte, not a clipped numeric reading. No reset bit is used to write the ECU or alter regeneration.
 
 ## Decode a full application-layer response
 
@@ -135,6 +141,16 @@ python3 tools/crafter_capture_review.py s000001.raw s000001.json --ecu-identity 
 The reference clock plus the supplied offset equals the capture uptime clock. Zero is appropriate only for independently aligned clocks. The tool uses only a preceding completed acquisition and the conservative age from its start; it does not carry a value past a failed acquisition or clipped measurement. Output includes bias, MAE, maximum error, coverage, raw control-mask/reference counts and SHA-256 provenance. An independent control-state label is not proof of actual soot oxidation. Exit 0 means at least one validly decoded reply for each of the five groups, not that measurements pass an accuracy requirement. Exit 1 means missing group coverage; exit 2 means invalid input. No pass/fail threshold for physical calibration is invented.
 
 Acceptance still requires a genuine naturally occurring regeneration, independently identified ECU and comparable reference values, including baseline and cooling observations. Do not induce a regeneration to obtain the data. A synthetic fixture or successful compilation is not vehicle validation.
+
+### Automatic control-episode evidence from the existing capture review
+
+The same `crafter_capture_review.py` command now also returns `episode_evidence`. No additional diagnostic queries or changes to the capture profile are required. The analysis uses complete, non-overlapping acquisition windows containing groups 69, 70, 73 and 75, with each reply used at most once. Both copies of the EGT low byte must agree. Repeated groups before a window is complete, failed reads, filter reinitialization, link change, excessive window width or a continuity gap break the evidence sequence. Group 68 is still included in the existing capture-coverage review. A clipped pre/post temperature or upper-clipped soot code breaks thermal evidence; clipped counter codes cannot establish a counter drop.
+
+The report distinguishes clear, low-mask request, shifted-only request, mixed masks, warming without a low-mask request, heating accompanied by modeled soot decrease, and observed clearing/cooling. It records the first and last observed request-window bounds, preceding clear baseline if available, number of request windows, corroborating windows, and why each candidate interval ended. At least two request windows are needed for sustained-control evidence. Heating-plus-soot evidence requires both candidate temperatures to rise at least two display steps (12 °C) and the soot code to decrease at least two codes relative to the same baseline. The thresholds are analysis choices, not physical thresholds or an ECU state decoder. A shift/mixed mask, loss of continuity or end of capture never implies a completed event.
+
+The reset review counts the traced bit-0 request independently of thermal evidence. A drop of at least two codes in at least two of the three bounded fuel/distance/time counters, together with a reset-request bit in the current or immediately preceding valid window, is reported as corroborated counter-reset evidence. Unflagged counter drops are kept separate. Even a reset with falling soot and cooling is not proof of successful regeneration. Exact event duration, oxidation, sensor scale, actual software version and false-positive rate remain unverified.
+
+Synthetic C1 tests exercise a sustained request with heating/soot decrease and cooling/reset evidence, hot operation without a request, shifted/mixed masks, sustained request without soot evidence, clipped values, a counter drop without a flag, duplicate/late/mismatched reads, transport changes, gaps, and an open or incomplete capture. All 256 reset-byte values are checked. The detector never assigns `regeneration_active` true or false. Real independent reference observations during natural regeneration and normal hot-load operation are still required before a definitive live indicator is accepted. An incomplete capture cannot establish that no event occurred.
 
 ## S3 display profile
 

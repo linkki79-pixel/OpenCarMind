@@ -139,7 +139,7 @@ def matched_pairs(records, a, b, max_window):
     pending = {}
     for item in records:
         g = item["group"]
-        if g not in (a, b):
+        if g not in (a, b) and item["status"] not in ("link_changed","filter_reinit"):
             continue
         if item["status"] != "decoded":
             # Never pair across a failed acquisition, even if the same group
@@ -155,6 +155,169 @@ def matched_pairs(records, a, b, max_window):
         end = max(left["end_ms"], right["end_ms"])
         valid = end-start <= max_window and left["status"] == right["status"] == "decoded"
         yield left, right, valid
+
+
+# The four-group window is deliberately stricter than the older pair
+# review. It joins complete, non-overlapping acquisitions without reusing
+# a reply, and never borrows a counter or status from a future window.
+EPISODE_GROUPS = {69, 70, 73, 75}
+COUNTER_FIELDS = ("fuel", "distance", "time")
+
+
+def episode_windows(records, max_window):
+    pending = {}
+    for item in records:
+        g = item["group"]
+        # A transport change is a barrier even on a different group.
+        if item["status"] in ("link_changed", "filter_reinit"):
+            pending.clear()
+            yield None, item["status"]
+            continue
+        if g not in EPISODE_GROUPS:
+            continue
+        if item["status"] != "decoded":
+            pending.clear()
+            yield None, item["status"]
+            continue
+        if g in pending:
+            # Do not silently drop a potentially contradictory observation.
+            pending.clear()
+            yield None, "repeated_group_before_window"
+        pending[g] = item
+        start = min(x["start_ms"] for x in pending.values())
+        if item["end_ms"] - start > max_window:
+            pending.clear()
+            yield None, "window_too_wide"
+            continue
+        if set(pending) != EPISODE_GROUPS:
+            continue
+        c, check, counters, thermal = (pending[g]["decoded"] for g in (69,70,73,75))
+        end = item["end_ms"]
+        pending.clear()
+        if c["egt_status"]["low_byte"] != check["egt_status"]["low_byte"]:
+            yield None, "control_low_byte_mismatch"
+            continue
+        low = c["egt_status"]["thermal_control_bits"]
+        shifted = c["egt_status"]["shifted_thermal_bits"]
+        pre, post = (thermal["cells"][j]["display_c"] for j in (1,3))
+        soot = thermal["cells"][2]["code"]
+        yield dict(start_ms=start,end_ms=end,low=low,shifted=shifted,
+                   pre=pre,post=post,soot=soot,
+                   reset_requested=check["counter_reset_evidence"]["request_bit"],
+                   counter_codes={name:counters["cells"][j]["code"]
+                                  for j,name in enumerate(COUNTER_FIELDS)}), None
+    if pending:
+        yield None, "incomplete_tail_window"
+
+
+def episode_review(records,max_window,max_gap):
+    """Report observed control intervals, not a physical regeneration verdict.
+
+    The reset bit is the statically traced request to reset the accumulator
+    and save time/distance baselines. It is not a successful-burn flag.
+    Thresholds here (two display codes and at least two request windows)
+    are analysis choices, not factory thermal setpoints.
+    """
+    if not all(math.isfinite(x) and x>0 for x in (max_window,max_gap)):
+        raise ValueError("time limits must be finite and positive")
+    phases=collections.Counter()
+    barriers=collections.Counter()
+    reset_counts=collections.Counter()
+    episodes=[]
+    current=None
+    baseline=None
+    prev=None
+
+    def close(reason, following=None):
+        nonlocal current,baseline
+        if current is None:return
+        current["end_reason"]=reason
+        current["following_window_end_ms"]=following["end_ms"] if following else None
+        current["sustained_control"]=current["request_windows"]>=2
+        current["heating_and_soot_drop_evidence"]=bool(current["corroborating_windows"])
+        current["regeneration_active"]=None
+        current["vehicle_validated"]=False
+        episodes.append(current)
+        current=baseline=None
+
+    def thermal_valid(w):
+        return w["pre"] is not None and w["post"] is not None and w["soot"]<255
+
+    for w,reason in episode_windows(records,max_window):
+        if reason is not None:
+            barriers[reason]+=1
+            phases["unavailable"]+=1
+            close("continuity_lost")
+            prev=None
+            continue
+        if prev is not None and w["end_ms"]-prev["end_ms"]>max_gap:
+            barriers["gap"]+=1
+            close("continuity_lost")
+            prev=None
+        if w["reset_requested"]:
+            reset_counts["request_bit_set"]+=1
+        # Both endpoints must be bounded. A clipped FF value is not a
+        # valid previous high counter from which to infer a reset.
+        drops=[]
+        if prev is not None:
+            for name in COUNTER_FIELDS:
+                a,b=prev["counter_codes"][name],w["counter_codes"][name]
+                if max(a,b)<255 and a-b>=2:drops.append(name)
+        reset_supported=(len(drops)>=2 and
+                         (w["reset_requested"] or (prev is not None and prev["reset_requested"])))
+        if drops:
+            reset_counts["counter_drop_windows"]+=1
+            if reset_supported:reset_counts["reset_flag_with_two_counter_drops"]+=1
+            elif len(drops)>=2:reset_counts["two_counter_drops_without_nearby_reset_flag"]+=1
+
+        # Do not make a heating/soot trend out of clipped temperature/soot.
+        if not thermal_valid(w):
+            phases["thermal_or_soot_unavailable"]+=1
+            close("continuity_lost")
+            prev=None
+            continue
+        if w["low"] and not w["shifted"]:
+            if current is None:
+                # A preceding clear sample gives useful pre-request
+                # evidence; otherwise the first request is the baseline.
+                baseline=prev if prev is not None and not (prev["low"] or prev["shifted"]) else w
+                current=dict(first_request_start_ms=w["start_ms"],first_request_end_ms=w["end_ms"],
+                             baseline_end_ms=baseline["end_ms"],
+                             baseline_control_clear=not (baseline["low"] or baseline["shifted"]),
+                             last_request_end_ms=w["end_ms"],request_windows=0,
+                             corroborating_windows=0,reset_corroborating_windows=0,
+                             cooling_at_clear=False)
+            current["request_windows"]+=1
+            current["last_request_end_ms"]=w["end_ms"]
+            if reset_supported:current["reset_corroborating_windows"]+=1
+            # At least two request observations and simultaneous evidence
+            # relative to the same baseline, never a one-code fluctuation.
+            corroborated=(current["request_windows"]>=2 and
+                          min(w[k]-baseline[k] for k in ("pre","post"))>=12 and
+                          baseline["soot"]-w["soot"]>=2)
+            if corroborated:current["corroborating_windows"]+=1
+            phases["heating_and_soot_drop_with_control" if corroborated else "control_requested"]+=1
+        elif w["shifted"]:
+            phases["mixed_masks" if w["low"] else "shifted_request_only"]+=1
+            close("shifted_or_mixed_request",w)
+        else:
+            if current is not None:
+                current["cooling_at_clear"]=bool(prev and
+                    max(w[k]-prev[k] for k in ("pre","post"))<=-12)
+                if reset_supported:current["reset_corroborating_windows"]+=1
+                phases["cooling_after_control_clear" if current["cooling_at_clear"] else "control_cleared"]+=1
+                close("control_clear_observed",w)
+            else:
+                phases["warming_without_control_mask" if prev and
+                       min(w[k]-prev[k] for k in ("pre","post"))>=12 else "control_mask_clear"]+=1
+        prev=w
+    close("capture_ended")
+    return {"assessment":"control_and_reset_evidence_not_physical_regeneration",
+            "vehicle_validated":False,"regeneration_active":None,
+            "phase_counts":dict(phases),"continuity_barriers":dict(barriers),
+            "counter_reset_counts":dict(reset_counts),
+            "control_episode_candidates":episodes,
+            "max_window_ms":max_window,"max_gap_ms":max_gap}
 
 
 def review(records, max_window, max_gap):
@@ -184,7 +347,8 @@ def review(records, max_window, max_gap):
         row = annotate(row,prev,max_gap/1000)
         evidence[row["phase_evidence"]] += 1
         prev = row
-    return {"groups":summary,"control_low_byte_comparison":dict(eq),"phase_evidence_counts":dict(evidence)}
+    return {"groups":summary,"control_low_byte_comparison":dict(eq),"phase_evidence_counts":dict(evidence),
+            "episode_evidence":episode_review(records,max_window,max_gap)}
 
 
 def reference_value(value, name):
