@@ -11,6 +11,7 @@ Only the Python standard library is needed.
 """
 import argparse
 import csv
+import hashlib
 import html
 import json
 import math
@@ -114,6 +115,13 @@ def class_band(minutes, model_rows, first_uptime, width=900):
             f"font-weight=600>What the model saw</text>{rects}{legend}</svg>")
 
 
+def table(headers, rows):
+    def cell(x, tag):
+        return f"<{tag}>{html.escape(str(x))}</{tag}>"
+    return ("<table><tr>"+"".join(cell(x, "th") for x in headers)+"</tr>"+
+            "".join("<tr>"+"".join(cell(x, "td") for x in row)+"</tr>" for row in rows)+"</table>")
+
+
 def shiftmatic_appendix(path, max_age, max_gap):
     """Explicitly associated, separately timed offline replay; no live I/O."""
     from crafter_shift_review import analyze, COLUMNS
@@ -134,11 +142,6 @@ def shiftmatic_appendix(path, max_age, max_gap):
               "frame_counts": counts, "gear_pair_comparison": r["gear_pair_comparison"],
               "gear_code_change_count": len(r["gear_code_changes"]),
               "gearbox_temperature_candidate": r["gearbox_temperature_candidate"]}
-    def table(headers, rows):
-        def cell(x, tag):
-            return f"<{tag}>{html.escape(str(x))}</{tag}>"
-        return ("<table><tr>"+"".join(cell(x, "th") for x in headers)+"</tr>"+
-                "".join("<tr>"+"".join(cell(x, "td") for x in row)+"</tr>" for row in rows)+"</table>")
     section = ("<h2>Shiftmatic evidence (offline)</h2>"
                "<p>Experimental static candidates, not a verified gear indication. "
                "The separate replay is associated by its filename only; its clock is not aligned "
@@ -177,6 +180,156 @@ def shiftmatic_appendix(path, max_age, max_gap):
     return result,section
 
 
+# The DPF chart uses the actual acquisition-window end times on the
+# session clock. Points are observations, not a held/continuous state.
+DPF_PHASES = {
+    "control_mask_clear": ("Mask clear", 0, "#64748b"),
+    "warming_without_control_mask": ("Unrequested warming", 1, "#b45309"),
+    "control_requested": ("Control request", 2, "#7c3aed"),
+    "heating_and_soot_drop_with_control": ("Heating + soot drop", 3, "#be123c"),
+    "shifted_request_only": ("Shifted / mixed masks", 4, "#a16207"),
+    "mixed_masks": ("Shifted / mixed masks", 4, "#a16207"),
+    "control_cleared": ("Clear / cooling", 5, "#0f766e"),
+    "cooling_after_control_clear": ("Clear / cooling", 5, "#0f766e"),
+    "thermal_or_soot_unavailable": ("Unavailable / gap", 6, "#475569"),
+    "unavailable": ("Unavailable / gap", 6, "#475569"),
+}
+
+
+def dpf_timeline_svg(timeline,first,ended):
+    if not timeline:
+        return "<p>No complete or rejected acquisition windows were recorded.</p>"
+    x0,x1=190,880
+    px=lambda t:x0+(t-first)/max(ended-first,1)*(x1-x0)
+    temperatures=[w[k] for w in timeline for k in ("pre","post") if w.get(k) is not None]
+    lo=min(temperatures,default=0)
+    hi=max(max(temperatures,default=1),lo+1)
+    py=lambda v:100-(v-lo)/(hi-lo)*70
+    sy=lambda v:179-v/254*54
+    out=["<svg viewBox='0 0 900 390' role='img' aria-label='DPF candidate observation timeline'>"]
+    def text(x,y,value,size=12,anchor="start"):
+        out.append(f"<text x='{x}' y='{y}' font-size='{size}' text-anchor='{anchor}'>{html.escape(str(value))}</text>")
+    def point(t,y,col,label):
+        out.append(f"<circle cx='{px(t):.2f}' cy='{y:.2f}' r='2.5' fill='{col}'><title>"
+                   f"{html.escape(label)}</title></circle>")
+    for j in range(5):
+        t=first+(ended-first)*j/4
+        x=px(t)
+        out.append(f"<line x1='{x:.2f}' x2='{x:.2f}' y1='22' y2='356' stroke='#d9dee5'/>")
+        text(x,376,f"{(t-first)/60000:.2f}",11,"end" if j==4 else "middle")
+    text(6,15,"Temperature candidates (°C)")
+    text(6,40,f"Pre-DPF: blue / post: orange",11)
+    text(6,55,f"Range {lo:g} to {hi:g}" if temperatures else "No bounded temperatures",11)
+    text(6,125,"Modeled soot code (0–254)")
+    text(6,143,"FF clipped; not soot mass",11)
+    for label,lane,col in dict.fromkeys(DPF_PHASES.values()):
+        y=206+lane*19
+        text(6,y+4,label)
+        out.append(f"<line x1='{x0}' x2='{x1}' y1='{y}' y2='{y}' stroke='#e5e7eb'/>")
+    text(6,344,"Reset request bit")
+    text(6,359,"Counter-reset evidence")
+    for w in timeline:
+        t=w["end_ms"]
+        time_label=f"{(w['start_ms']-first)/1000:.3f}–{(t-first)/1000:.3f} s"
+        phase=w["phase"]
+        _,lane,col=DPF_PHASES[phase]
+        detail=w.get("reason") or phase
+        point(t,206+lane*19,col,f"{time_label}: {detail}")
+        for key,label,color in (("pre","Pre-DPF","#2563eb"),("post","Post-DPF","#b45309")):
+            if w.get(key) is not None:
+                point(t,py(w[key]),color,f"{time_label}: {label} {w[key]} °C candidate")
+        if w.get("soot") is not None and w["soot"]<255:
+            point(t,sy(w["soot"]),"#0f766e",f"{time_label}: modeled soot code {w['soot']}")
+        if w.get("reset_requested"):
+            point(t,340,"#7c3aed",f"{time_label}: counter-reset request bit")
+        if w.get("reset_supported"):
+            fields=", ".join(w["counter_drop_fields"])
+            point(t,355,"#b45309",f"{time_label}: reset evidence; counter drops: {fields}")
+    text(6,376,"Minutes since first drive row",11)
+    out.append("</svg>")
+    return "".join(out)
+
+
+def dpf_appendix(path,rows,csv_hash,max_window,max_gap):
+    """Review only an explicitly selected, independently identified BA/5176 session."""
+    from crafter_capture_review import GROUPS, load_capture, review, uint
+    raw,meta_path=path.with_suffix(".raw"),path.with_suffix(".json")
+    base={"vehicle_validated":False,"regeneration_active":None,
+          "ecu_identity_asserted":"074906032BA/5176"}
+    if not raw.is_file() or not meta_path.is_file():
+        return dict(base,status="missing"),"<h2>DPF evidence</h2><p>Capture or metadata missing; no evidence shown.</p>"
+    try:
+        # The logger starts seq at 1 and C1 capture after the first row.
+        # A filename match alone is not enough to align two records.
+        if any(uint(r.get("seq"))!=i for i,r in enumerate(rows,1)):
+            raise ValueError("noncontiguous drive row sequence")
+        times=[uint(r.get("uptime_ms")) for r in rows]
+        if any(a>b for a,b in zip(times,times[1:])):
+            raise ValueError("reversed drive timestamps")
+        first,last=times[0],times[-1]
+        meta,records,hashes=load_capture(raw,meta_path,(first,last,len(rows)))
+        ended=meta["ended_uptime_ms"]
+        result=review(records,max_window,max_gap,include_timeline=True)
+        if csv_hash!=hashlib.sha256(path.read_bytes()).hexdigest():
+            raise ValueError("drive CSV changed during review")
+    except (OSError,ValueError,TypeError) as exc:
+        print(f"DPF appendix rejected: {exc}",file=sys.stderr)
+        return dict(base,status="invalid"),"<h2>DPF evidence</h2><p>Invalid or unclosed capture; no evidence shown.</p>"
+    e=result["episode_evidence"]
+    timeline=e["timeline"]
+    groups=result["groups"]
+    coverage_ok=all(groups[str(g)]["decoded"]>0 and
+                    groups[str(g)]["coverage"]==1 for g in GROUPS)
+    usable=any(w["phase"] not in ("unavailable","thermal_or_soot_unavailable") for w in timeline)
+    incomplete=(not coverage_ok or not usable or meta.get("custom_capture_incomplete") is True
+                or bool(e["continuity_barriers"]) or bool(e["phase_counts"].get("thermal_or_soot_unavailable")))
+    # Coverage counts concern observed attempts, not the full drive.
+    # A missing prefix/suffix longer than the selected continuity limit
+    # cannot be treated as an observed clear state.
+    windows=[w for w in timeline if "low" in w]
+    leading=max(0,windows[0]["start_ms"]-first) if windows else None
+    trailing=max(0,last-windows[-1]["end_ms"]) if windows else None
+    incomplete=incomplete or leading is None or leading>max_gap or trailing>max_gap
+    episodes=e["control_episode_candidates"]
+    info=dict(base,status="incomplete" if incomplete else "candidate_only",
+              observed_windows=len(windows),unobserved_prefix_ms=leading,
+              unobserved_suffix_ms=trailing,
+              capture_incomplete=meta.get("custom_capture_incomplete") is True,
+              max_window_ms=max_window,max_gap_ms=max_gap,
+              groups=groups,phase_counts=e["phase_counts"],
+              continuity_barriers=e["continuity_barriers"],
+              counter_reset_counts=e["counter_reset_counts"],
+              control_episode_candidates=len(episodes),
+              sustained_control_candidates=sum(x["sustained_control"] for x in episodes),
+              heating_and_soot_drop_candidates=sum(x["heating_and_soot_drop_evidence"] for x in episodes),
+              csv_sha256=csv_hash,**hashes)
+    section=("<h2>DPF control and reset evidence (offline)</h2>"
+             "<p>BA/5176 identity asserted by the operator. All readings and intervals are "
+             "static candidates, not a verified physical regeneration. Markers use completed "
+             "acquisition windows on the closed session's uptime clock; gaps are not interpolated. "
+             "Coverage counts refer to recorded attempts, not proof that the entire drive was observed. "
+             "Absence of a physical regeneration cannot be established from this report.</p>"
+             f"<p>Window limit: {max_window} ms; continuity limit: {max_gap} ms "
+             "(analysis settings, not factory thresholds).</p>")
+    if incomplete:
+        section+="<p>Incomplete evidence: missing/invalid readings, gaps or incomplete capture. Absence of an event cannot be established.</p>"
+    section+=dpf_timeline_svg(timeline,first,ended)
+    section+="<h3>Measurement coverage</h3>"
+    section+=table(("Group","Attempts","Decoded"),((g,groups[str(g)]["attempts"],groups[str(g)]["decoded"]) for g in GROUPS))
+    section+="<h3>Observed control-episode candidates</h3>"
+    section+=f"<p>{len(episodes)} intervals; first 100 shown. Bounds are observations, not exact event durations.</p>"
+    section+=table(("First request s","Last request s","Request windows","Heating/soot evidence","Reset evidence","End reason"),
+                   ((f"{(x['first_request_start_ms']-first)/1000:.3f}",
+                     f"{(x['last_request_end_ms']-first)/1000:.3f}",x["request_windows"],
+                     x["corroborating_windows"],x["reset_corroborating_windows"],x["end_reason"])
+                    for x in episodes[:100]))
+    for heading,counts in (("Phase observations",e["phase_counts"]),
+                            ("Counter-reset observations",e["counter_reset_counts"]),
+                            ("Continuity barriers",e["continuity_barriers"])):
+        section+=f"<h3>{heading}</h3>"+table(("Observation","Count"),sorted(counts.items()))
+    return info,section
+
+
 def session_page(info, rows, model_rows, appendix=""):
     uptime = column(rows, "uptime_ms")
     minutes = [(u - uptime[0]) / 60000 if u is not None else None for u in uptime]
@@ -184,7 +337,7 @@ def session_page(info, rows, model_rows, appendix=""):
     band = class_band(info["minutes"], model_rows, uptime[0]) if model_rows else \
         "<p class=k>No model results file (.ml.csv) for this session.</p>"
     facts = "".join(f"<tr><td class=k>{html.escape(k.replace('_', ' '))}</td><td>{html.escape(str(v))}</td></tr>"
-                    for k, v in info.items() if k not in ("id","shiftmatic"))
+                    for k, v in info.items() if k not in ("id","shiftmatic","dpf"))
     body = (f"<h1>Session {info['id']}</h1><p><a href=index.html>All drives</a></p><table>{facts}</table>"
             f"{charts}{band}{appendix}")
     return PAGE.format(title=f"Session {info['id']}", body=body)
@@ -204,15 +357,26 @@ def find_sessions(source):
     return sorted(p for p in folder.glob("s[0-9]*.csv") if re.fullmatch(r"s\d+\.csv", p.name))
 
 
-def build(source, out, shift_limits=None):
+def build(source, out, shift_limits=None, dpf_options=None):
+    if dpf_options is not None:
+        if (len(dpf_options)!=3 or not isinstance(dpf_options[0],str)
+                or not re.fullmatch(r"s[0-9]+",dpf_options[0])
+                or any(type(x) is not int or x<=0 for x in dpf_options[1:])):
+            raise ValueError("DPF requires one exact session and two positive integer limits")
     if shift_limits is not None and (len(shift_limits)!=2 or not all(math.isfinite(x) and x>0 for x in shift_limits)):
         raise ValueError("Shiftmatic time limits must be finite and positive")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     infos = []
-    for path in find_sessions(source):
+    paths=find_sessions(source)
+    if dpf_options is not None and not any(p.stem==dpf_options[0] for p in paths):
+        raise ValueError("selected BA/5176 session not found")
+    for path in paths:
+        dpf_selected=dpf_options is not None and path.stem==dpf_options[0]
+        csv_hash=hashlib.sha256(path.read_bytes()).hexdigest() if dpf_selected else None
         rows = read_rows(path)
         if len(rows) < 2:
+            if dpf_selected:raise ValueError("selected BA/5176 session has fewer than two rows")
             continue
         model_path = path.with_name(path.stem + ".ml.csv")
         model_rows = read_rows(model_path) if model_path.exists() else []
@@ -220,6 +384,9 @@ def build(source, out, shift_limits=None):
         appendix=""
         if shift_limits is not None:
             info["shiftmatic"],appendix=shiftmatic_appendix(path.with_name(path.stem+".shift.csv"),*shift_limits)
+        if dpf_selected:
+            info["dpf"],dpf_section=dpf_appendix(path,rows,csv_hash,*dpf_options[1:])
+            appendix+=dpf_section
         (out / f"{path.stem}.html").write_text(session_page(info, rows, model_rows, appendix))
         infos.append(info)
     if not infos:
@@ -229,6 +396,9 @@ def build(source, out, shift_limits=None):
     summary = {"generated": time.strftime("%Y-%m-%d %H:%M:%S"), "sessions": len(infos), "latest": infos[-1],
                "total_km": round(sum(i["distance_km"] for i in infos), 1),
                "total_minutes": round(sum(i["minutes"] for i in infos), 1)}
+    if dpf_options is not None:
+        selected=next(i for i in infos if i["id"]==dpf_options[0])
+        summary["dpf_review"]={"session_id":selected["id"],**selected["dpf"]}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     return infos
 
@@ -240,7 +410,17 @@ def main():
     p.add_argument("--watch", type=int, metavar="SECONDS", help="rebuild every SECONDS while the source exists")
     p.add_argument("--shiftmatic-max-age-s", type=float, help="opt in to associated .shift.csv candidate evidence")
     p.add_argument("--shiftmatic-max-gap-s", type=float, help="maximum gear-code continuity gap; both limits required")
+    p.add_argument("--ba5176-dpf-session",help="exact session stem independently verified as BA/5176")
+    p.add_argument("--dpf-max-window-ms",type=int,help="maximum full C1 window; all DPF options required")
+    p.add_argument("--dpf-max-gap-ms",type=int,help="maximum window continuity gap")
     args = p.parse_args()
+    dpf=(args.ba5176_dpf_session,args.dpf_max_window_ms,args.dpf_max_gap_ms)
+    if any(x is not None for x in dpf):
+        if (not dpf[0] or not re.fullmatch(r"s[0-9]+",dpf[0])
+                or any(x is None or x<=0 for x in dpf[1:])):
+            p.error("DPF requires one independently verified BA/5176 session and both positive limits")
+    else:
+        dpf=None
     age,gap=args.shiftmatic_max_age_s,args.shiftmatic_max_gap_s
     limits=None
     if age is not None or gap is not None:
@@ -249,7 +429,10 @@ def main():
         limits=(age,gap)
     while True:
         if Path(args.source).exists():
-            infos = build(args.source, args.out, limits)
+            try:
+                infos = build(args.source, args.out, limits,dpf)
+            except ValueError as exc:
+                p.error(str(exc))
             print(f"{time.strftime('%H:%M:%S')}  {len(infos)} sessions, latest {infos[-1]['id']}", flush=True)
         elif not args.watch:
             raise SystemExit(f"{args.source} does not exist")

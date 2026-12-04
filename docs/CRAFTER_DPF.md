@@ -152,6 +152,12 @@ The reset review counts the traced bit-0 request independently of thermal eviden
 
 Synthetic C1 tests exercise a sustained request with heating/soot decrease and cooling/reset evidence, hot operation without a request, shifted/mixed masks, sustained request without soot evidence, clipped values, a counter drop without a flag, duplicate/late/mismatched reads, transport changes, gaps, and an open or incomplete capture. All 256 reset-byte values are checked. The detector never assigns `regeneration_active` true or false. Real independent reference observations during natural regeneration and normal hot-load operation are still required before a definitive live indicator is accepted. An incomplete capture cannot establish that no event occurred.
 
+### Existing dashboard integration
+
+The optional `--timeline` argument adds the underlying acquisition-window observations and timestamped continuity barriers to the existing capture-review JSON. The default summary remains compact. A link change or adapter reinitialization invalidates preceding reference values from every group, even when it was reported by another captured group.
+
+The [optional DPF appendix in the existing drive report](DASHBOARD.md#optional-ba5176-dpf-evidence) uses that same analysis and checks the closed CSV session against its raw log and metadata before drawing the timeline. It shows candidate temperatures and modeled soot codes, request/clear/shifted-mask observations and reset evidence without claiming successful soot oxidation. No additional capture profile, ECU command or firmware change is required.
+
 ## S3 display profile
 
 The [dashboard example](../examples/crafter-ba5176.dashboard.custom_pids.example.csv) selects eight already traced candidate indicators for the original 172x320 S3 display. The boost slot now reports gauge boost (Boost rel est) in bar, from group 24 filtered boost minus ambient pressure in the same response. Both pressure codes must be non-clipped (01–FE). It does not enable fuel-proxy learning or replace the separate engine/thermal/research profiles. No automatic activation. The optional sixth display page shows every configured custom slot and its full configured name/unit, with missing or stale values marked unavailable. Its fuel-source footer describes the selected economy source separately from the display-only ECU fuel candidate.

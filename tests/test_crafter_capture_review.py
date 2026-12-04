@@ -32,6 +32,19 @@ def row(group,start,end,status="framing_ok",reply=None,rx="7E8"):
     return [end,f"C1:21{group:02X}:7E0:{rx}:{status}:{start}",reply.encode("ascii").hex()]
 
 
+def window(t,low=0,shifted=0,pre=160,post=165,soot=100,
+           reset=0,counters=(30,40,50),repeat_low=None):
+    """One synthetic four-group C1 window; all values are raw codes."""
+    r69="6145"+f"10FF0010FF0010FF{shifted:02X}10FF{low:02X}"+PADDING*4
+    r70="6146"+f"10FF{low if repeat_low is None else repeat_low:02X}3EC3033000003000{reset:02X}"+PADDING*4
+    fuel,dist,duration=counters
+    r73="6149"+f"131B{fuel:02X}5C0A{dist:02X}0878{duration:02X}1765{soot:02X}"+PADDING*4
+    r75="614B"+f"053CD8053C{pre:02X}1765{soot:02X}053C{post:02X}"+PADDING*4
+    return [row(g,t+10*j,t+10*j+5,reply=payload)
+            for j,(g,payload) in enumerate(((69,r69),(70,r70),(73,r73),(75,r75)))]
+
+
+
 class CaptureReviewTest(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
@@ -108,27 +121,68 @@ class CaptureReviewTest(unittest.TestCase):
         meta=metadata();meta["custom_pids"]=[]
         with self.assertRaises(ValueError):list(capture.read_capture(self.raw,meta))
 
-    def window(self,t,low=0,shifted=0,pre=160,post=165,soot=100,
-               reset=0,counters=(30,40,50),repeat_low=None):
-        """One synthetic four-group C1 window; all values are raw codes."""
-        r69="6145"+f"10FF0010FF0010FF{shifted:02X}10FF{low:02X}"+PADDING*4
-        r70="6146"+f"10FF{low if repeat_low is None else repeat_low:02X}3EC3033000003000{reset:02X}"+PADDING*4
-        fuel,dist,duration=counters
-        r73="6149"+f"131B{fuel:02X}5C0A{dist:02X}0878{duration:02X}1765{soot:02X}"+PADDING*4
-        r75="614B"+f"053CD8053C{pre:02X}1765{soot:02X}053C{post:02X}"+PADDING*4
-        return [row(g,t+10*j,t+10*j+5,reply=payload)
-                for j,(g,payload) in enumerate(((69,r69),(70,r70),(73,r73),(75,r75)))]
-
     def episode_result(self,rows,window=40,gap=250):
         self.write(rows)
         return capture.review(self.read(),window,gap)["episode_evidence"]
 
+    def test_optional_timeline_preserves_windows_and_barriers(self):
+        rows=(window(0)+window(100,low=1,pre=180,post=190,soot=96)
+              +[row(68,200,205,status="link_changed",reply="")]
+              +window(300,low=1,pre=182,post=192,soot=92)
+              +window(1000,low=1,pre=185,post=194,soot=88))
+        self.write(rows)
+        rec=self.read()
+        default=capture.review(rec,40,250)["episode_evidence"]
+        result=capture.review(rec,40,250,include_timeline=True)["episode_evidence"]
+        trace=result.pop("timeline")
+        self.assertEqual(default,result)
+        self.assertEqual([(x["start_ms"],x["end_ms"],x["phase"],x["reason"]) for x in trace],[
+            (0,35,"control_mask_clear",None),(100,135,"control_requested",None),
+            (200,205,"unavailable","link_changed"),(300,335,"control_requested",None),
+            (1000,1000,"unavailable","gap"),(1000,1035,"control_requested",None)])
+        self.assertNotIn("pre",trace[2])
+        self.assertNotIn("soot",trace[4])
+        self.assertEqual(trace[1]["pre"],480)
+        self.assertEqual(trace[1]["post"],540)
+        self.assertEqual(trace[1]["soot"],96)
+        self.assertEqual(len(result["control_episode_candidates"]),3)
+        self.assertTrue(all(not e["sustained_control"] for e in result["control_episode_candidates"]))
+
+    def test_other_group_transport_barrier_invalidates_reference(self):
+        other=[15,"C1:210F:7E0:7E8:link_changed:11",""]
+        self.write([row(75,0,10),other,row(75,30,35)])
+        rec=self.read()
+        self.assertIsNone(rec[1]["group"])
+        ref=self.root/"reference.csv"
+        ref.write_text("time_ms,pre_dpf_c\n10,600\n20,600\n35,600\n")
+        counts=capture.compare_reference(rec,ref,0,100)["signals"]["pre_dpf_c"]["counts"]
+        self.assertEqual(counts,{"reference":3,"matched":2,"invalid":1})
+
+    def test_closed_capture_binding(self):
+        self.write(window(100)+window(200))
+        meta=metadata()
+        meta.update(ended_uptime_ms=300,rows=3)
+        self.meta.write_text(json.dumps(meta))
+        _,rec,hashes=capture.load_capture(self.raw,self.meta,(90,250,3))
+        self.assertEqual(len(rec),8)
+        self.assertEqual(len(hashes["raw_sha256"]),64)
+        for field,value in (("ended_uptime_ms",None),("ended_uptime_ms",220),
+                            ("rows",2),("session_id",True),("session_id",2)):
+            with self.subTest(field=field,value=value):
+                bad=dict(meta);bad[field]=value
+                self.meta.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    capture.load_capture(self.raw,self.meta,(90,210,3))
+        self.meta.write_text(json.dumps(meta))
+        with self.assertRaisesRegex(ValueError,"outside closed drive"):
+            capture.load_capture(self.raw,self.meta,(101,250,3))
+
     def test_control_episode_corroboration_and_reset(self):
-        rows=(self.window(0)+
-              self.window(100,low=1,pre=163,post=168)+
-              self.window(200,low=1,pre=180,post=190,soot=96)+
-              self.window(300,low=1,pre=182,post=192,soot=92,reset=1)+
-              self.window(400,pre=177,post=187,soot=90,counters=(0,0,0)))
+        rows=(window(0)+
+              window(100,low=1,pre=163,post=168)+
+              window(200,low=1,pre=180,post=190,soot=96)+
+              window(300,low=1,pre=182,post=192,soot=92,reset=1)+
+              window(400,pre=177,post=187,soot=90,counters=(0,0,0)))
         result=self.episode_result(rows)
         self.assertEqual(result["phase_counts"],{
             "control_mask_clear":1,"control_requested":1,
@@ -150,11 +204,11 @@ class CaptureReviewTest(unittest.TestCase):
         self.assertIsNone(result["regeneration_active"])
 
     def test_hot_unrequested_and_shifted_not_active(self):
-        rows=(self.window(0,pre=160,post=170)+
-              self.window(100,pre=190,post=200,soot=93)+
-              self.window(200,shifted=2,pre=200,post=210,soot=90)+
-              self.window(300,low=1,shifted=2,pre=204,post=214,soot=80)+
-              self.window(400,pre=210,post=220,soot=78))
+        rows=(window(0,pre=160,post=170)+
+              window(100,pre=190,post=200,soot=93)+
+              window(200,shifted=2,pre=200,post=210,soot=90)+
+              window(300,low=1,shifted=2,pre=204,post=214,soot=80)+
+              window(400,pre=210,post=220,soot=78))
         result=self.episode_result(rows)
         self.assertEqual(result["phase_counts"],{"control_mask_clear":1,
             "warming_without_control_mask":2,"shifted_request_only":1,"mixed_masks":1})
@@ -162,9 +216,9 @@ class CaptureReviewTest(unittest.TestCase):
         self.assertIsNone(result["regeneration_active"])
 
     def test_sustained_control_without_soot_evidence(self):
-        result=self.episode_result(self.window(0,low=1)+
-            self.window(100,low=1,pre=190,post=190,soot=99)+
-            self.window(200,shifted=2,pre=200,post=200,soot=80))
+        result=self.episode_result(window(0,low=1)+
+            window(100,low=1,pre=190,post=190,soot=99)+
+            window(200,shifted=2,pre=200,post=200,soot=80))
         e,=result["control_episode_candidates"]
         self.assertTrue(e["sustained_control"])
         self.assertFalse(e["heating_and_soot_drop_evidence"])
@@ -173,12 +227,12 @@ class CaptureReviewTest(unittest.TestCase):
 
     def test_clipping_reset_and_unflagged_counter_drop(self):
         result=self.episode_result(
-            self.window(0,counters=(255,255,255),reset=1)+
-            self.window(100,counters=(30,40,50))+
-            self.window(200,counters=(0,0,0))+
-            self.window(300,reset=2,counters=(0,0,0))+
-            self.window(400,low=1,pre=255)+
-            self.window(500,low=1,pre=180,post=200,soot=255))
+            window(0,counters=(255,255,255),reset=1)+
+            window(100,counters=(30,40,50))+
+            window(200,counters=(0,0,0))+
+            window(300,reset=2,counters=(0,0,0))+
+            window(400,low=1,pre=255)+
+            window(500,low=1,pre=180,post=200,soot=255))
         self.assertEqual(result["counter_reset_counts"],{
             "request_bit_set":1,"counter_drop_windows":1,
             "two_counter_drops_without_nearby_reset_flag":1})
@@ -186,28 +240,28 @@ class CaptureReviewTest(unittest.TestCase):
         self.assertEqual(result["control_episode_candidates"],[])
 
     def test_window_barriers_and_open_episode(self):
-        base=self.window(0,low=1)
+        base=window(0,low=1)
         cases=[
-            ("control_low_byte_mismatch",self.window(100,low=1,repeat_low=0)),
-            ("read_failed",self.window(100,low=1)[:2]+[row(75,120,125,"read_failed","NO DATA")]),
+            ("control_low_byte_mismatch",window(100,low=1,repeat_low=0)),
+            ("read_failed",window(100,low=1)[:2]+[row(75,120,125,"read_failed","NO DATA")]),
             ("link_changed",[row(68,100,105,"link_changed","")]),
             ("filter_reinit",[row(68,100,105,"filter_reinit","")]),
             ("repeated_group_before_window",[row(69,100,105),row(69,110,115)]),
-            ("window_too_wide",self.window(100)[:3]+[row(75,155,160)]),
+            ("window_too_wide",window(100)[:3]+[row(75,155,160)]),
         ]
         for barrier,middle in cases:
             with self.subTest(barrier=barrier):
-                result=self.episode_result(base+middle+self.window(200,low=1,pre=200,post=210,soot=70))
+                result=self.episode_result(base+middle+window(200,low=1,pre=200,post=210,soot=70))
                 self.assertGreaterEqual(result["continuity_barriers"].get(barrier,0),1)
                 e,f=result["control_episode_candidates"]
                 self.assertEqual(e["end_reason"],"continuity_lost")
                 self.assertEqual(f["end_reason"],"capture_ended")
                 self.assertFalse(f["sustained_control"])
                 self.assertFalse(f["heating_and_soot_drop_evidence"])
-        result=self.episode_result(base+self.window(400,low=1,pre=200,post=210,soot=70))
+        result=self.episode_result(base+window(400,low=1,pre=200,post=210,soot=70))
         self.assertEqual(result["continuity_barriers"],{"gap":1})
         self.assertEqual(len(result["control_episode_candidates"]),2)
-        result=self.episode_result(base+self.window(100)[:2])
+        result=self.episode_result(base+window(100)[:2])
         self.assertEqual(result["continuity_barriers"],{"incomplete_tail_window":1})
         self.assertEqual(result["control_episode_candidates"][0]["end_reason"],"continuity_lost")
 
@@ -232,6 +286,10 @@ class CaptureReviewTest(unittest.TestCase):
         self.assertTrue(result["capture_incomplete"])
         self.assertFalse(result["vehicle_validated"])
         self.assertIsNone(result["regeneration_active"])
+        traced=subprocess.run(cmd+["--timeline"],capture_output=True,text=True,check=True)
+        trace=json.loads(traced.stdout)["episode_evidence"]["timeline"]
+        self.assertEqual(len(trace),1)
+        self.assertEqual(trace[0]["phase"],"control_requested")
         self.write([row(69,0,10)])
         self.assertEqual(subprocess.run(cmd,capture_output=True).returncode,1)
         self.assertEqual(subprocess.run(cmd+["--reference",str(self.raw)],capture_output=True).returncode,2)

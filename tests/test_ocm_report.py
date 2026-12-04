@@ -5,6 +5,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import hashlib
+import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -120,6 +123,145 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Speed",page)
         with self.assertRaises(ValueError):
             ocm_report.build(self.sessions,self.out,(float("nan"),.2))
+
+    def dpf_capture(self):
+        # Synthetic C1 bytes, using the existing fixture writer and
+        # exact logger-style sequence/timestamps. Never real-car data.
+        from test_crafter_capture_review import metadata, row, window
+        name="s000001"
+        path=self.sessions/(name+".csv")
+        rows=[[i+1,1000+i*100,1800000000000+i*100,1500,36,85,12] for i in range(60)]
+        write_session(self.sessions,name,rows)
+        raw=path.with_suffix(".raw")
+        meta_path=path.with_suffix(".json")
+        meta=metadata()
+        meta.update(ended_uptime_ms=7100,rows=60)
+        meta_path.write_text(json.dumps(meta))
+        records=(window(2000)+[row(68,2050,2055)]
+                 +window(3000,low=1,pre=163,post=168)
+                 +window(4000,low=1,pre=180,post=190,soot=96)
+                 +window(5000,low=1,pre=182,post=192,soot=92,reset=1)
+                 +window(6000,pre=177,post=187,soot=90,counters=(0,0,0)))
+        self.write_raw(raw,records)
+        return path,raw,meta_path,meta,records
+
+    @staticmethod
+    def write_raw(path,records):
+        with path.open("w",newline="") as f:
+            w=csv.writer(f);w.writerow(["uptime_ms","pid","hex"]);w.writerows(records)
+
+    def test_optional_dpf_report_and_provenance(self):
+        path,raw,meta_path,meta,records=self.dpf_capture()
+        ocm_report.build(self.sessions,self.out)
+        before=(self.out/"s000002.html").read_bytes()
+        self.assertNotIn("DPF control and reset evidence",(self.out/"s000001.html").read_text())
+        infos=ocm_report.build(self.sessions,self.out,dpf_options=("s000001",40,1500))
+        result=infos[0]["dpf"]
+        self.assertEqual(result["status"],"candidate_only")
+        self.assertEqual(result["ecu_identity_asserted"],"074906032BA/5176")
+        self.assertFalse(result["vehicle_validated"])
+        self.assertIsNone(result["regeneration_active"])
+        self.assertEqual(result["control_episode_candidates"],1)
+        self.assertEqual(result["sustained_control_candidates"],1)
+        self.assertEqual(result["heating_and_soot_drop_candidates"],1)
+        self.assertEqual(result["counter_reset_counts"]["reset_flag_with_two_counter_drops"],1)
+        for key,p in (("csv_sha256",path),("raw_sha256",raw),("metadata_sha256",meta_path)):
+            self.assertEqual(result[key],hashlib.sha256(p.read_bytes()).hexdigest())
+        self.assertNotIn("dpf",infos[1])
+        self.assertEqual((self.out/"s000002.html").read_bytes(),before)
+        page=(self.out/"s000001.html").read_text()
+        self.assertIn("DPF control and reset evidence (offline)",page)
+        self.assertIn("not a verified physical regeneration",page)
+        self.assertIn("counter-reset request bit",page)
+        self.assertIn("reset evidence; counter drops: fuel, distance, time",page)
+        self.assertIn("control_clear_observed",page)
+        self.assertNotIn("https://",page)
+        chart=re.search(r"<svg[^>]*aria-label='DPF candidate observation timeline'>.*?</svg>",page).group()
+        root=ET.fromstring(chart)
+        self.assertEqual(len(root.findall(".//circle")),22) # five windows, four markers each + two reset marks
+        self.assertEqual(root.findall(".//polyline"),[])
+        self.assertTrue(all(190<=float(c.get("cx"))<=880 for c in root.findall(".//circle")))
+        self.assertTrue(all(0<=float(c.get("cy"))<390 for c in root.findall(".//circle")))
+        # The latest session can be ordinary; don't attach evidence to another drive.
+        summary=json.loads((self.out/"summary.json").read_text())
+        self.assertNotIn("dpf",summary["latest"])
+        self.assertEqual(summary["dpf_review"],dict(result,session_id="s000001"))
+        self.assertEqual(result["observed_windows"],5)
+        self.assertEqual(result["unobserved_prefix_ms"],1000)
+        self.assertEqual(result["unobserved_suffix_ms"],865)
+        self.assertNotIn("DPF control and reset evidence",(self.out/"latest.html").read_text())
+
+    def test_dpf_gaps_clips_and_incomplete_capture(self):
+        from test_crafter_capture_review import row, window
+        _,raw,meta_path,meta,records=self.dpf_capture()
+        # A failed group-68 transport acquisition breaks even a complete
+        # four-group sequence. The later clipped window is not a valid phase.
+        records=records[:9]+[row(68,3500,3505,status="link_changed",reply="")]+records[9:]
+        records+=window(10000,low=1,pre=255)
+        self.write_raw(raw,records)
+        meta["custom_capture_incomplete"]=True
+        meta["ended_uptime_ms"]=11000
+        meta_path.write_text(json.dumps(meta))
+        result=ocm_report.build(self.sessions,self.out,dpf_options=("s000001",40,1500))[0]["dpf"]
+        self.assertEqual(result["status"],"incomplete")
+        self.assertTrue(result["capture_incomplete"])
+        self.assertEqual(result["continuity_barriers"]["link_changed"],1)
+        self.assertEqual(result["continuity_barriers"]["gap"],1)
+        self.assertEqual(result["phase_counts"]["thermal_or_soot_unavailable"],1)
+        page=(self.out/"s000001.html").read_text()
+        self.assertIn("Absence of an event cannot be established",page)
+        self.assertIn("clipped_thermal_or_soot",page)
+        self.assertNotIn("Pre-DPF 930 °C candidate",page)
+
+    def test_dpf_rejects_wrong_session_open_bounds_and_changed_csv(self):
+        path,raw,meta_path,meta,records=self.dpf_capture()
+        for change in ({"session_id":2},{"rows":61},{"ended_uptime_ms":None},
+                       {"ended_uptime_ms":6800}):
+            with self.subTest(change=change):
+                meta_path.write_text(json.dumps(dict(meta,**change)))
+                result=ocm_report.build(self.sessions,self.out,dpf_options=("s000001",40,1500))[0]["dpf"]
+                self.assertEqual(result["status"],"invalid")
+                page=(self.out/"s000001.html").read_text()
+                self.assertNotIn("DPF candidate observation timeline",page)
+                self.assertIn("Speed",page)
+        meta_path.write_text(json.dumps(meta))
+        self.write_raw(raw,[[999,"C1:2145:7E0:7E8:read_failed:990",""]]+records)
+        result=ocm_report.build(self.sessions,self.out,dpf_options=("s000001",40,1500))[0]["dpf"]
+        self.assertEqual(result["status"],"invalid")
+        self.write_raw(raw,records)
+        rows=ocm_report.read_rows(path)
+        result,_=ocm_report.dpf_appendix(path,rows,"wrong_hash",40,1500)
+        self.assertEqual(result["status"],"invalid")
+        raw.unlink()
+        result=ocm_report.build(self.sessions,self.out,dpf_options=("s000001",40,1500))[0]["dpf"]
+        self.assertEqual(result["status"],"missing")
+        self.assertNotIn("DPF candidate observation timeline",(self.out/"s000001.html").read_text())
+
+    def test_dpf_unobserved_drive_tail_is_incomplete(self):
+        path,raw,meta_path,meta,records=self.dpf_capture()
+        # Perfect per-group decoding is not continuous drive coverage.
+        rows=ocm_report.read_rows(path)
+        rows[-1]["uptime_ms"]="20000"
+        meta["ended_uptime_ms"]=21000
+        meta_path.write_text(json.dumps(meta))
+        with path.open("w",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=HEADER);w.writeheader();w.writerows(rows)
+        result=ocm_report.build(self.sessions,self.out,dpf_options=("s000001",40,1500))[0]["dpf"]
+        self.assertEqual(result["status"],"incomplete")
+        self.assertGreater(result["unobserved_suffix_ms"],1500)
+        self.assertTrue(all(g["coverage"]==1 for g in result["groups"].values()))
+
+    def test_dpf_cli_selection_and_limits(self):
+        self.dpf_capture()
+        cmd=[sys.executable,str(ROOT/"tools/ocm_report.py"),str(self.sessions),str(self.out)]
+        for args in (["--ba5176-dpf-session","s000001"],["--dpf-max-window-ms","40"],
+                     ["--ba5176-dpf-session","../bad","--dpf-max-window-ms","40","--dpf-max-gap-ms","1500"],
+                     ["--ba5176-dpf-session","s999999","--dpf-max-window-ms","40","--dpf-max-gap-ms","1500"]):
+            self.assertEqual(subprocess.run(cmd+args,capture_output=True).returncode,2)
+        result=subprocess.run(cmd+["--ba5176-dpf-session","s000001","--dpf-max-window-ms","40",
+                                  "--dpf-max-gap-ms","1500"],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn("DPF candidate observation timeline",(self.out/"s000001.html").read_text())
 
     def test_session_without_model_file_says_so(self):
         ocm_report.build(self.sessions, self.out)
