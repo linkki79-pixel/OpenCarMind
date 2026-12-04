@@ -2,6 +2,7 @@
 // closing second included), standardised with ML_NORM_*, untrained channels forced to missing, then values, masks
 // and sample-to-sample differences, oldest sample first, NHWC [1][1][ML_WINDOW][ML_IN_CHANNELS].
 #include <cmath>
+#include <atomic>
 #include <new>
 #include <cstdio>
 #include <cstring>
@@ -138,8 +139,8 @@ EXT_RAM_BSS_ATTR static float   s_wx[ML_WINDOW][ML_CHANNELS];
 EXT_RAM_BSS_ATTR static uint8_t s_wm[ML_WINDOW][ML_CHANNELS];
 /* ml_set_paused(): no feeding, no windows, no inference, model stays resident */
 static volatile bool s_paused;
-static volatile bool s_factory_suppressed;
-static volatile uint32_t s_history_epoch;
+static std::atomic<bool> s_factory_suppressed{false};
+static std::atomic<uint32_t> s_history_epoch{0};
 static uint32_t s_stats_epoch;
 EXT_RAM_BSS_ATTR static ml_msg_t s_run;           /* received by the inference task */
 static ml_rev_in_t s_rev_in;                         /* set by the OBD task just before ml_feed() */
@@ -163,7 +164,7 @@ extern "C" void ml_reset_history(void)
     memset(s_ring_n, 0, sizeof s_ring_n);
     s_t0_ms = -1;
     s_last_run_ms = 0;
-    s_history_epoch++;
+    s_history_epoch.fetch_add(1);
     memset(&s_rev_in,0,sizeof s_rev_in);
 }
 
