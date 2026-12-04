@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS = -std=c11 -Wall -Wextra -O1 -I../../main -Istubs -D_GNU_SOURCE
-SRCS = test_main.c ../../main/custom_pids.c ../../main/fault_engine.c ../../main/pattern.c ../../main/pattern_load.c ../../main/adapter_match.c ../../main/econ.c ../../main/obd_fresh.c ../../main/harden.c ../../main/power_state.c ../../main/ecu_select.c
+SRCS = test_main.c ../../main/custom_pids.c ../../main/fault_engine.c ../../main/pattern.c ../../main/pattern_load.c ../../main/adapter_match.c ../../main/econ.c ../../main/obd_fresh.c ../../main/harden.c ../../main/power_state.c ../../main/ecu_select.c ../../main/crafter_can.c
 
 run: carmind_tests
 	./carmind_tests
@@ -162,7 +162,7 @@ guard: guard_tests
 	./guard_audit.sh
 guard_tests: test_adapter_guard.c ../../main/adapter_guard.c ../../main/adapter_guard.h
 	$(CC) $(CFLAGS) -o $@ test_adapter_guard.c ../../main/adapter_guard.c
-carmind_tests: $(SRCS) ../../main/custom_pids.h ../../main/fault_engine.h
+carmind_tests: $(SRCS) ../../main/custom_pids.h ../../main/fault_engine.h ../../main/crafter_can.h
 	$(CC) $(CFLAGS) -o $@ $(SRCS) -lm
 
 # CarMind R.E.V learners (fuel head, airflow constant, calibration, state file) and the fuel source picker

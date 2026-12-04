@@ -26,6 +26,7 @@ static int fails, checks;
 #include "adapter_match.h"
 #include "obd_fresh.h"
 #include "econ.h"
+#include "crafter_can.h"
 #include "harden.h"
 #include "power_state.h"
 #define CHECK(cond) do { checks++; if (!(cond)) { fails++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -333,6 +334,55 @@ static void test_adapter_profiles(void)
 
 static bool near(double a, double b, double tol) { return a > b - tol && a < b + tol; }
 
+static void test_crafter_can(void)
+{
+    crafter_can_sample_t out;
+    uint8_t data[8] = {0, 0x07, 0xD0, 0, 0, 0, 0, 0};
+    CHECK(crafter_ba_can_decode(0x308, false, false, data, 8, &out));
+    CHECK(out.kind == CRAFTER_CAN_RPM && out.valid_mask == 1 && out.candidate_mask == 0 && out.value[0] == 2000);
+    data[1] = 0xFF; data[2] = 0xFF;
+    CHECK(crafter_ba_can_decode(0x308, false, false, data, 8, &out) && out.valid_mask == 0);
+    CHECK(!crafter_ba_can_decode(0x308, true, false, data, 8, &out) && out.kind == CRAFTER_CAN_NONE);
+    CHECK(!crafter_ba_can_decode(0x308, false, true, data, 8, &out));
+    CHECK(!crafter_ba_can_decode(0x308, false, false, data, 7, &out));
+    CHECK(!crafter_ba_can_decode(0x308, false, false, data, 9, &out));
+    CHECK(!crafter_ba_can_decode(0x308, false, false, NULL, 8, &out));
+    CHECK(!crafter_ba_can_decode(0x308, false, false, data, 8, NULL));
+    CHECK(!crafter_ba_can_decode(0x8308, false, false, data, 8, &out));
+    CHECK(!crafter_ba_can_decode(0x123, false, false, data, 8, &out));
+    /* Torque: 0x0C80 = 300 Nm; ignore upper flags. Ceiling and unavailable are invalid. */
+    const uint8_t torque[8] = {0xEC, 0x80, 0x07, 0xD0, 0x1F, 0xFE, 0xFF, 0xFF};
+    CHECK(crafter_ba_can_decode(0x312, false, false, torque, 8, &out));
+    CHECK(out.kind == CRAFTER_CAN_TORQUE && out.valid_mask == 3 && out.candidate_mask == 0);
+    CHECK(out.raw[0] == 0xEC80 && NEAR(out.value[0], 300.0f) && NEAR(out.value[1], 0.0f));
+    /* All possible fuel words, compared to an independently generated forward table. */
+    static int32_t expected[65536];
+    for (unsigned i = 0; i < 65536; i++) expected[i] = -1;
+    unsigned encoded = 0;
+    for (unsigned x = 0; x <= 32767; x++) {
+        unsigned w = x * 694u / 217u;
+        if (w >= 65534u) break;
+        expected[w] = (int32_t)x;
+        encoded++;
+    }
+    bool complete = true;
+    for (unsigned w = 0; w <= 65535u; w++) {
+        data[5] = (uint8_t)(w >> 8); data[6] = (uint8_t)w;
+        bool ok = crafter_ba_can_decode(0x608, false, false, data, 8, &out);
+        bool valid = expected[w] >= 0;
+        if (!ok || out.kind != CRAFTER_CAN_FUEL || out.raw[0] != w ||
+            out.valid_mask != valid || out.candidate_mask != valid ||
+            (valid && fabsf(out.value[0] - expected[w] / 100.0f) > 0.0001f)) {
+            complete = false;
+            break;
+        }
+    }
+    CHECK(complete && encoded > 20000 && encoded < 21000);
+    /* 4.00 L/h produces 1279 counts in the BA candidate transform. */
+    memset(data, 0, sizeof data); data[5] = 0x04; data[6] = 0xFF;
+    CHECK(crafter_ba_can_decode(0x608, false, false, data, 8, &out) && out.valid_mask == 1 && NEAR(out.value[0], 4.0f));
+}
+
 static void test_econ(void)
 {
     /* units from where the board is: Wi-Fi country first, time zone only for the unambiguous UK */
@@ -603,6 +653,7 @@ int main(void)
     test_adapter_names();
     test_adapter_profiles();
     test_econ();
+    test_crafter_can();
     test_obd_fresh();
     test_pattern();
     test_formula();
