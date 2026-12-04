@@ -62,6 +62,17 @@ class CrafterReplayTest(unittest.TestCase):
         self.assertEqual(r[1]["interval_s"], "")
         self.assertIn("malformed=4 backwards=1", p.stderr)
 
+    def test_unrelated_short_classic_frames(self):
+        p, r = self.replay(
+            "(1.000000) can0 230#12\n"
+            "(1.100000) can0 238#00112233\n"
+            "(1.200000) can0 100#\n"
+            "(1.300000) can0 608#000000000004FF20\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(r), 1)
+        self.assertEqual(r[0]["fuel_lph_candidate"], "4.00")
+        self.assertIn("ignored=3 malformed=0", p.stderr)
+
     def test_empty_capture(self):
         p, r = self.replay("")
         self.assertEqual(p.returncode, 0)

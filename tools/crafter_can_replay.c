@@ -47,12 +47,16 @@ static int parse_line(const char *line, const char *channel, double *time, unsig
     if (hash - frame == 8) return 0;
     if (hash - frame != 3 || !parse_hex(frame, 3, id) || *id > 0x7FF) return -1;
     if (hash[1] == '#' || hash[1] == 'R' || hash[1] == 'r') return 0;
-    if (strlen(hash + 1) != 16) return -1;
-    for (unsigned i = 0; i < 8; i++) {
+    size_t digits = strlen(hash + 1);
+    if (digits > 16 || digits % 2) return -1;
+    for (size_t i = 0; i < digits / 2; i++) {
         unsigned v;
         if (!parse_hex(hash + 1 + 2 * i, 2, &v)) return -1;
         data[i] = (uint8_t)v;
     }
+    /* Real captures also contain valid short frames for other CAN IDs. */
+    if (*id != 0x308 && *id != 0x312 && *id != 0x608) return 0;
+    if (digits != 16) return -1;
     *time = t;
     return 1;
 }
