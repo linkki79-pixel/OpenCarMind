@@ -21,7 +21,7 @@ pub struct SessionInfo {
     pub fuel_l: Option<f64>,
     /// km per litre over the drive; None until 0.5 km and 0.02 L are counted.
     pub economy_kpl: Option<f64>,
-    /// Where the fuel figure came from: "pid", "maf", "model", or None.
+    /// Where the fuel figure came from: "pid", "maf", "model", "phys", "learned", "inj", or None.
     pub fuel_source: Option<String>,
     /// How the board showed this drive: "metric", "us" or "uk" (from the session JSON; "metric" when absent).
     pub units: String,

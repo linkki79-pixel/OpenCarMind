@@ -388,8 +388,9 @@ void rev_row_outputs(float *torque_nm, uint8_t *torque_src, bool *torque_idle, f
     if (o.ready && isfinite(o.left_raw_l)) { *tank_left_l = o.left_raw_l * s_c; *tank_range_km = o.range_km; }
 }
 
-void rev_row(const obd_values_t *row, int64_t now_ms, fuel_src_t src, float raw_lph, float dt_s, bool level_fresh)
+void rev_row(const obd_values_t *row, int64_t now_ms, fuel_src_t src, float raw_lph, float dt_s, bool level_fresh, int fuel_type)
 {
+    (void)fuel_type;
     if (!s_ready) return;
     if (s_last_row_ms) { float gap = (float)(now_ms - s_last_row_ms); if (gap < 10000) s_row_ms = s_row_ms ? s_row_ms + (gap - s_row_ms) / 20 : gap; }
     s_last_row_ms = now_ms;
@@ -424,7 +425,7 @@ void rev_row(const obd_values_t *row, int64_t now_ms, fuel_src_t src, float raw_
     /* scored at the stoichiometric ratio: the label's own rows carry the commanded ratio, so fuel-cut seconds count against
        physics a little; that is the same error the estimate would make on screen with a stale ratio */
     if (phys) {
-        in.phys_lph = econ_maf_lph(maf_mean_est, false, 0, OBD_HAS(row, F_fuel_type) ? (int)row->f[F_fuel_type] : 0);
+        in.phys_lph = econ_maf_lph(maf_mean_est, false, 0, fuel_type);
         in.phys_ok = in.phys_lph >= 0;
     }
 #endif

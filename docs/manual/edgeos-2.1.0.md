@@ -294,7 +294,7 @@ Values straight from the car, with no model in between.
 
 Fuel use now and for this drive, and how your fill-ups correct it.
 
-For a known diesel, airflow without a usable commanded ratio is not used to calculate fuel use or train the learner. The available model estimates have not been validated on diesel cars.
+For a known diesel, airflow without a usable commanded ratio is not used to calculate fuel use or train the learner. A verified custom injection-quantity reading can be enabled using the [diesel injection quantity settings](esp32-s3.md#diesel-injection-quantity). The source is tagged INJ and shown as an estimate, not used as a fuel-head training label. The available model estimates have not been validated on diesel cars.
 
 - **Source tag:** top right: where the fuel figure comes from. NO SOURCE means there is none yet.
 - **Fuel rate now:** fuel use in L/h

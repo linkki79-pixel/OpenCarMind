@@ -42,10 +42,10 @@ const char *units_dist_label(units_t u) { return u == UNITS_METRIC ? "km" : "mi"
 
 const char *fuel_src_name(fuel_src_t s)
 {
-    return s == FUEL_PID ? "pid" : s == FUEL_MAF ? "maf" : s == FUEL_MODEL ? "model" : s == FUEL_PHYS ? "phys" : s == FUEL_LEARNED ? "learned" : "";
+    return s == FUEL_PID ? "pid" : s == FUEL_MAF ? "maf" : s == FUEL_MODEL ? "model" : s == FUEL_PHYS ? "phys" : s == FUEL_LEARNED ? "learned" : s == FUEL_INJECTION ? "inj" : "";
 }
 
-bool econ_src_is_estimate(fuel_src_t s) { return s == FUEL_MODEL || s == FUEL_PHYS || s == FUEL_LEARNED; }
+bool econ_src_is_estimate(fuel_src_t s) { return s == FUEL_MODEL || s == FUEL_PHYS || s == FUEL_LEARNED || s == FUEL_INJECTION; }
 
 static bool maf_valid(bool ok, float g) { return ok && g >= 0 && g < 655.0f; }   /* 0xFFFF (655.35 g/s) is a sensor fault, not air */
 static bool est_valid(bool ok, float lph) { return ok && lph >= 0 && lph < 100; }
@@ -55,6 +55,9 @@ float econ_fuel_pick(const econ_in_t *in, fuel_src_t *src)
     fuel_src_t dummy;
     if (!src) src = &dummy;
     if (in->rate_ok && in->rate_lph >= 0 && in->rate_lph < 3213) { *src = FUEL_PID; return in->rate_lph; }
+    if (econ_is_diesel(in->fuel_type) && in->injection_ok && in->injection_lph >= 0 && in->injection_lph < 3213) {
+        *src = FUEL_INJECTION; return in->injection_lph;
+    }
     if (maf_valid(in->maf_ok, in->maf_gps)) {
         float maf = econ_maf_lph(in->maf_gps, in->lambda_ok, in->lambda, in->fuel_type);
         if (maf >= 0) { *src = FUEL_MAF; return maf; }
@@ -76,13 +79,27 @@ float econ_fuel_lph(bool rate_ok, float rate_lph, bool maf_ok, float maf_gps, bo
                     bool model_ok, float model_lph, fuel_src_t *src)
 {
     econ_in_t in = {rate_ok, rate_lph, maf_ok, maf_gps, lambda_ok, lambda, fuel_type, model_ok, model_lph,
-                    false, 0, false, 0, FUEL_MODEL};
+                    false, 0, false, 0, FUEL_MODEL, false, 0};
     return econ_fuel_pick(&in, src);
+}
+
+bool econ_is_diesel(int fuel_type)
+{ return fuel_type == 4 || fuel_type == 19 || fuel_type == 23; }
+
+float econ_diesel_injection_lph(float mg_cycle, float rpm, unsigned cylinders)
+{
+    if (!(mg_cycle >= 0 && mg_cycle <= 300 && rpm >= 0 && rpm <= 12000) || cylinders < 1 || cylinders > 16) return -1;
+    return mg_cycle * rpm * cylinders * 0.03f / 832.0f;
+}
+
+bool econ_injection_pair_fresh(bool rpm_read, bool injection_read, uint32_t rpm_ms, uint32_t injection_ms, uint32_t now_ms)
+{
+    return rpm_read && injection_read && now_ms - rpm_ms <= 2000u && now_ms - injection_ms <= 2000u;
 }
 
 float econ_maf_lph(float maf_gps, bool lambda_ok, float lambda, int fuel_type)
 {
-    bool diesel = fuel_type == 4 || fuel_type == 19 || fuel_type == 23;     /* PID 0x51: diesel, hybrid diesel, bifuel diesel */
+    bool diesel = econ_is_diesel(fuel_type);
     float afr = diesel ? 14.5f : 14.7f;                                      /* stoichiometric air-fuel ratio by mass */
     float density = diesel ? 832.0f : 745.0f;                                /* g/L */
     float lam = 1.0f;

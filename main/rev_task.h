@@ -35,7 +35,7 @@ typedef struct { bool phys_ok; float phys_maf_gps; bool learned_ok; float learne
 void  rev_drive_started(void);
 void  rev_estimates(const obd_values_t *row, rev_est_t *out);
 /* After econ picked raw_lph from src (negative = unknown): labels, physics, ledger. dt_s since the last row, 0 for the first. */
-void  rev_row(const obd_values_t *row, int64_t now_ms, fuel_src_t src, float raw_lph, float dt_s, bool level_fresh);
+void  rev_row(const obd_values_t *row, int64_t now_ms, fuel_src_t src, float raw_lph, float dt_s, bool level_fresh, int fuel_type);
 /* After rev_row: torque (NAN when none; *idle while the car stands) and the tank figures (negative when not ready). */
 void  rev_row_outputs(float *torque_nm, uint8_t *torque_src, bool *torque_idle, float *tank_left_l, float *tank_range_km);
 void  rev_drive_ended(void);

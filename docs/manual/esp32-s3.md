@@ -258,6 +258,16 @@ The board keeps the choice after a restart. What R.E.V learned stays on the SD c
 
 Shown in km/L, or mpg in the US and the UK, from the best source your car has. A car that gives nothing shows "--".
 
+### Diesel injection quantity
+
+A four-stroke diesel can report its total injected fuel mass per cylinder per cycle. If you have verified that reading and its scaling for your ECU, you can opt in by adding the eighth column `DieselCylinders` to that row in `custom_pids.csv`. The unit must be `mg/cyc`, and the cylinder count must be between 1 and 16. The quantity must include all injection events, not just the main injection or a requested target.
+
+The normal columns remain `ModePID,Description,Min,Max,Units,Formula,Header`. Leave the eighth column blank for ordinary custom PIDs. Use only one injection definition. On CAN the engine address must be verified and match the configured header, if present. A non-CAN connection must use its existing engine session without a custom header.
+
+The fuel estimate in L/h is the quantity in mg/cyc times rpm times cylinder count times 0.03, divided by the assumed diesel density of 832 g/L. Both readings must be from the same polling cycle and no more than 2 s old. The board prefers the car's own fuel-rate PID, then this injection estimate, then the normal sources. Injection is tagged `inj` in the logs and shown as an estimate. It is not a fuel-head training label.
+
+No vehicle-specific quantity PID is supplied here. Verify the total quantity and the resulting consumption against independent measurements, especially during DPF regeneration, before relying on the estimate.
+
 ### Fill-ups
 
 Enter each fill-up on the desktop app's Fuel page. The app sends them to the board, and the board corrects its fuel figures from what you pumped.
@@ -266,7 +276,7 @@ Enter each fill-up on the desktop app's Fuel page. The app sends them to the boa
 
 The board learns your tank size from the fuel used against the drop in the fuel level. This works with either model.
 
-When neither a fuel-rate reading nor usable airflow-based fuel calculation is available, the board uses an available estimate and shows it in amber. For a known diesel, airflow without a usable commanded ratio is not enough to calculate fuel use and is not used as a training label. The shipped models have not been validated on diesel cars.
+When neither a fuel-rate reading nor a usable fuel calculation from injection quantity or airflow is available, the board uses an available estimate and shows it in amber. For a known diesel, airflow without a usable commanded ratio is not enough to calculate fuel use and is not used as a training label. The shipped models have not been validated on diesel cars.
 
 <a id="faults"></a>
 

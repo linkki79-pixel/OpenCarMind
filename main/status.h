@@ -38,7 +38,7 @@ typedef struct {
     uint8_t  custom_count;
     /* fuel and economy, worked out per row by elm327.c (econ.h); negative = unknown */
     float    fuel_lph_calc;     /* best available fuel rate, L/h */
-    uint8_t  fuel_src;          /* fuel_src_t: none, car PID, MAF, model, physics or learned estimate */
+    uint8_t  fuel_src;          /* fuel_src_t: none, car PID, MAF, model, physics, learned or injection estimate */
     double   trip_km;           /* this drive, counted while the fuel rate was known */
     float    trip_fuel_l;
     float    econ_trip_kpl;     /* km/L over the drive so far */

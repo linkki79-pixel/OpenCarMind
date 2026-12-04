@@ -7,6 +7,7 @@
  * Economy is distance over fuel: km/L, mpg (US gallon) or mpg (imperial gallon). */
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef enum { UNITS_METRIC = 0, UNITS_US = 1, UNITS_UK = 2 } units_t;
 
@@ -22,9 +23,9 @@ const char *units_dist_label(units_t u);    /* "km" or "mi" */
 
 /* Where a fuel rate came from. Older cars fall down the list; nothing is guessed past the estimates. FUEL_PHYS and
    FUEL_LEARNED come from CarMind R.E.V (rev_learn.h); they were appended, so the CSV values of the older ones did not change. */
-typedef enum { FUEL_NONE = 0, FUEL_PID, FUEL_MAF, FUEL_MODEL, FUEL_PHYS, FUEL_LEARNED } fuel_src_t;
-const char *fuel_src_name(fuel_src_t s);     /* "", "pid", "maf", "model", "phys", "learned" */
-/* Model, physics or learned: a figure the board worked out, shown in amber. */
+typedef enum { FUEL_NONE = 0, FUEL_PID, FUEL_MAF, FUEL_MODEL, FUEL_PHYS, FUEL_LEARNED, FUEL_INJECTION } fuel_src_t;
+const char *fuel_src_name(fuel_src_t s);     /* "", "pid", "maf", "model", "phys", "learned", "inj" */
+/* Model, physics, learned or injection calculation: an estimate shown in amber. */
 bool econ_src_is_estimate(fuel_src_t s);
 
 /* Fuel rate in L/h from the best source available, or a negative value with FUEL_NONE. fuel_type is PID 0x51 (0 unknown).
@@ -34,11 +35,16 @@ float econ_fuel_lph(bool rate_ok, float rate_lph, bool maf_ok, float maf_gps, bo
                     bool model_ok, float model_lph, fuel_src_t *src);
 /* Fuel L/h from airflow in g/s and the commanded ratio (0 = decel fuel cut). Returns -1 for diesel without a usable ratio. */
 float econ_maf_lph(float maf_gps, bool lambda_ok, float lambda, int fuel_type);
+bool econ_is_diesel(int fuel_type);
+/* Total injected mg per cylinder per four-stroke cycle. Diesel density: 832 g/L. Negative = invalid. */
+float econ_diesel_injection_lph(float mg_cycle, float rpm, unsigned cylinders);
+/* Both inputs must come from this polling cycle and be at most 2 s old. */
+bool econ_injection_pair_fresh(bool rpm_read, bool injection_read, uint32_t rpm_ms, uint32_t injection_ms, uint32_t now_ms);
 
-/* Everything econ_fuel_pick() may choose from. Car PID first, then MAF, then the estimates: `prefer` (FUEL_PHYS, FUEL_LEARNED or
+/* Everything econ_fuel_pick() may choose from. Car PID first, then opted-in diesel injection, then MAF, then the estimates: `prefer` (FUEL_PHYS, FUEL_LEARNED or
    FUEL_MODEL, from R.E.V's running errors) when it is available, else physics, learned, factory model in that order. The physics
    estimate is an airflow (g/s) and goes through the MAF formula, so AFR, lambda and diesel handling stay in one place.
-   With phys_ok and learned_ok false and prefer FUEL_MODEL this is exactly econ_fuel_lph(). */
+   With injection_ok, phys_ok and learned_ok false and prefer FUEL_MODEL this is exactly econ_fuel_lph(). */
 typedef struct {
     bool rate_ok;    float rate_lph;
     bool maf_ok;     float maf_gps;
@@ -48,6 +54,7 @@ typedef struct {
     bool phys_ok;    float phys_maf_gps;
     bool learned_ok; float learned_lph;
     fuel_src_t prefer;
+    bool injection_ok; float injection_lph;
 } econ_in_t;
 float econ_fuel_pick(const econ_in_t *in, fuel_src_t *src);
 

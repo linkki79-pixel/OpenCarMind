@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <math.h>
 #include "esp_log.h"
 #include "custom_pids.h"
 #include "events.h"
@@ -11,7 +12,7 @@ static const char *TAG = "custom_pid";
 
 /* ------------------------------------------------------------ formula evaluator */
 #define MAX_DEPTH 16   /* nesting of "(" and unary "-": bounds recursion on the OBD task stack */
-typedef struct { const char *p; const uint8_t *b; int n; bool err; int depth; } ev_t;
+typedef struct { const char *p; const uint8_t *b; int n; bool err; bool strict; int depth; } ev_t;
 
 static void skip_ws(ev_t *e) { while (*e->p == ' ' || *e->p == '\t') e->p++; }
 
@@ -55,7 +56,10 @@ static float parse_factor(ev_t *e)
         skip_ws(e);
         if (*e->p == ':') {
             e->p++;
-            int bit = (int)strtol(e->p, (char **)&e->p, 10);
+            char *end;
+            long bit = strtol(e->p, &end, 10);
+            if (end == e->p || bit < 0 || bit > 7) { e->err = true; return 0; }
+            e->p = end;
             v = ((int)v >> bit) & 1;
         }
         skip_ws(e);
@@ -74,7 +78,7 @@ static float parse_term(ev_t *e)
     for (;;) {
         skip_ws(e);
         if (*e->p == '*') { e->p++; v *= parse_factor(e); }
-        else if (*e->p == '/') { e->p++; float d = parse_factor(e); v = d != 0 ? v / d : 0; }
+        else if (*e->p == '/') { e->p++; float d = parse_factor(e); if (e->strict && d == 0) e->err = true; v = d != 0 ? v / d : 0; }
         else return v;
     }
 }
@@ -90,14 +94,30 @@ static float parse_expr(ev_t *e)
     }
 }
 
-bool custom_pid_eval(const char *formula, const uint8_t *bytes, int n, float *result)
+static bool eval(const char *formula, const uint8_t *bytes, int n, float *result, bool strict)
 {
-    ev_t e = { .p = formula, .b = bytes, .n = n, .err = false };
+    ev_t e = { .p = formula, .b = bytes, .n = n, .err = false, .strict = strict };
     float v = parse_expr(&e);
     skip_ws(&e);
-    if (*e.p != 0) e.err = true;
+    if (*e.p != 0 || (strict && !isfinite(v))) e.err = true;
     if (!e.err) *result = v;
     return !e.err;
+}
+
+bool custom_pid_eval(const char *formula, const uint8_t *bytes, int n, float *result)
+{ return eval(formula, bytes, n, result, false); }
+
+bool custom_pid_eval_strict(const char *formula, const uint8_t *bytes, int n, float *result)
+{ return eval(formula, bytes, n, result, true); }
+
+int custom_pid_injection_index(const custom_pid_t *pids, size_t n)
+{
+    int idx = -1;
+    for (size_t i = 0; i < n; i++) if (pids[i].diesel_cylinders) {
+        if (idx >= 0) return -1;
+        idx = (int)i;
+    }
+    return idx;
 }
 
 /* ------------------------------------------------------------ CSV loader */
@@ -114,6 +134,7 @@ static void write_example(const char *path)
           "#  ModePID  = mode + PID/DID in hex, e.g. 0133 (mode 01 PID 33) or 22F40C (mode 22 DID F40C)\n"
           "#  Formula  = A,B,C.. are reply data bytes; + - * / ( ) and {A:3} for bit 3 of A\n"
           "#  Header   = 0 for functional (broadcast) addressing, or an 11-bit CAN ECU id such as 7E0\n"
+          "# Optional eighth column DieselCylinders (1..16): only for verified total mg/cyc per cylinder.\n"
           "# Tire pressure (TPMS) is manufacturer specific: look up your make's mode-22 DIDs and add them here.\n"
           "ModePID,Description,Min,Max,Units,Formula,Header\n"
           "0133,Baro,0,255,kPa,A,0\n"
@@ -151,21 +172,27 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
     char line[200];
     size_t n = 0;
     while (n < max && fgets(line, sizeof line, f)) {
+        /* A truncated row is not a definition. Discard its remaining bytes. */
+        if (!strchr(line, '\n') && !feof(f)) {
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+            continue;
+        }
         trim(line);
         if (!line[0] || line[0] == '#') continue;
         if (strncasecmp(line, "ModePID", 7) == 0) continue;
-        char *f7[7] = {0};
+        char *f7[8] = {0};
         int k = 0;
         char *p = line;
         f7[k++] = p;
-        while (k < 7 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
+        while (k < 8 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
         if (k < 6) { ESP_LOGW(TAG, "skip malformed line: %s", line); continue; }
         for (int i = 0; i < k; i++) trim(f7[i]);
         custom_pid_t *c = &out[n];
         memset(c, 0, sizeof *c);
         /* reject, never truncate: a cut command is a different request, a cut header a different ECU */
         if (strlen(f7[0]) >= sizeof c->cmd || strlen(f7[5]) >= sizeof c->formula ||
-            (k == 7 && strlen(f7[6]) >= sizeof c->header)) {
+            (k >= 7 && strlen(f7[6]) >= sizeof c->header)) {
             sys_event(EV_WARN, "Custom PID %.12s refused: a field is too long", f7[0]);
             continue;
         }
@@ -173,7 +200,7 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
         snprintf(c->name, sizeof c->name, "%s", f7[1]);
         snprintf(c->unit, sizeof c->unit, "%s", f7[4]);
         snprintf(c->formula, sizeof c->formula, "%s", f7[5]);
-        if (k == 7 && f7[6][0] && strcmp(f7[6], "0") != 0) snprintf(c->header, sizeof c->header, "%s", f7[6]);
+        if (k >= 7 && f7[6][0] && strcmp(f7[6], "0") != 0) snprintf(c->header, sizeof c->header, "%s", f7[6]);
         /* reply prefix: (mode + 0x40) followed by the PID digits */
         size_t L = strlen(c->cmd);
         if (L < 4 || L % 2 || !all_hex(c->cmd)) { ESP_LOGW(TAG, "bad ModePID %s", c->cmd); continue; }
@@ -182,6 +209,16 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
         if (!read_only_service(c->cmd)) { sys_event(EV_WARN, "Custom PID %s refused: not a read-only service", c->cmd); continue; }
         size_t H = strlen(c->header);
         if (H && !((H == 3 || H == 6) && all_hex(c->header))) { sys_event(EV_WARN, "Custom PID header %s refused", c->header); continue; }
+        if (k == 8 && f7[7][0]) {
+            char *end;
+            long cylinders = strtol(f7[7], &end, 10);
+            if (*end || cylinders < 1 || cylinders > 16 || strcmp(f7[4], "mg/cyc") != 0 ||
+                strncmp(c->cmd, "09", 2) == 0) {
+                sys_event(EV_WARN, "Custom PID %s refused: invalid diesel injection definition", c->cmd);
+                continue;
+            }
+            c->diesel_cylinders = (uint8_t)cylinders;
+        }
         char m[3] = {c->cmd[0], c->cmd[1], 0};
         int mode = (int)strtol(m, NULL, 16) + 0x40;
         snprintf(c->prefix, sizeof c->prefix, "%02X%s", mode, c->cmd + 2);

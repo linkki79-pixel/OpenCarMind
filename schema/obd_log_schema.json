@@ -670,7 +670,7 @@
       {
         "name": "fuel_src",
         "type": "string",
-        "desc": "Where fuel_lph_calc came from: pid (PID 0x5E), maf (MAF and the commanded equivalence ratio, PID 0x44, 0 = fuel cut), model (the on-board estimate), empty = none"
+        "desc": "Where fuel_lph_calc came from: pid (PID 0x5E), maf (MAF and the commanded equivalence ratio, PID 0x44, 0 = fuel cut), model (the on-board estimate), phys (physics estimate), learned (learned estimate), inj (opted-in diesel injection estimate), empty = none"
       },
       {
         "name": "trip_km",
@@ -728,7 +728,8 @@
           "name": "",
           "unit": "",
           "formula": "",
-          "header": ""
+          "header": "",
+          "diesel_cylinders": "optional cylinder count for injection estimates"
         }
       ],
       "time_sync": {

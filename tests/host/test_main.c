@@ -41,7 +41,15 @@ static void test_formula(void)
     CHECK(custom_pid_eval("{D:0}", b, 4, &v) && NEAR(v, 1.0f));
     CHECK(custom_pid_eval("{D:1}", b, 4, &v) && NEAR(v, 0.0f));
     CHECK(custom_pid_eval("-A + 2*B", b, 4, &v) && NEAR(v, -26.0f + 496.0f));
-    CHECK(custom_pid_eval("A/0", b, 4, &v) && NEAR(v, 0.0f));          /* divide by zero guarded */
+    CHECK(custom_pid_eval("A/0", b, 4, &v) && NEAR(v, 0.0f));          /* legacy display behavior */
+    CHECK(custom_pid_eval_strict("((A*256)+B)/4", b, 4, &v) && NEAR(v, 1726.0f));
+    CHECK(!custom_pid_eval_strict("A/0", b, 4, &v));
+    CHECK(!custom_pid_eval_strict("A/(B-B)", b, 4, &v));
+    CHECK(!custom_pid_eval_strict("1e100", b, 4, &v));
+    CHECK(!custom_pid_eval_strict("{A:-1}", b, 4, &v));
+    CHECK(!custom_pid_eval_strict("{A:8}", b, 4, &v));
+    CHECK(!custom_pid_eval_strict("{A:}", b, 4, &v));
+    CHECK(!custom_pid_eval_strict("E", b, 4, &v));
     CHECK(!custom_pid_eval("E", b, 4, &v));                               /* missing byte */
     CHECK(!custom_pid_eval("A+", b, 4, &v));                              /* syntax error */
     CHECK(custom_pid_eval("AA", b, 4, &v) == false);                      /* index 26 out of range */
@@ -63,6 +71,29 @@ static void test_custom_csv(void)
     CHECK(strcmp(out[0].cmd, "0133") == 0 && strcmp(out[0].prefix, "4133") == 0 && out[0].header[0] == 0);
     CHECK(strcmp(out[1].cmd, "222813") == 0 && strcmp(out[1].prefix, "622813") == 0 && strcmp(out[1].header, "7E0") == 0);
     CHECK(strcmp(out[1].name, "Tyre FL") == 0 && strcmp(out[1].unit, "bar") == 0);
+    CHECK(out[0].diesel_cylinders == 0 && out[1].diesel_cylinders == 0);
+    CHECK(custom_pid_injection_index(out, n) == -1);
+
+    /* Synthetic IDs and scaling: parser tests, not vehicle definitions. */
+    f = fopen(path, "w");
+    fputs("ModePID,Description,Min,Max,Units,Formula,Header,DieselCylinders\n"
+          "0133,Baro,0,255,kPa,A\n"
+          "221234,Quantity,0,100,mg/cyc,(A*256+B)/10,7E0,5\n"
+          "221235,BadUnit,0,100,mg/s,A,7E0,5\n"
+          "221236,BadCount,0,100,mg/cyc,A,7E0,0\n"
+          "221237,BadCount,0,100,mg/cyc,A,7E0,17\n"
+          "221238,BadCount,0,100,mg/cyc,A,7E0,5x\n"
+          "0902,BadMode,0,100,mg/cyc,A,7E0,5\n"
+          "2E1234,Write,0,100,mg/cyc,A,7E0,5\n"
+          "221239,Extra,0,100,mg/cyc,A,7E0,5,4\n"
+          "0105,Coolant,0,100,degC,A-40,0,\n", f);
+    fclose(f);
+    n = custom_pids_load(path, out, 8);
+    CHECK(n == 3 && out[0].diesel_cylinders == 0 && out[1].diesel_cylinders == 5 && out[2].diesel_cylinders == 0);
+    CHECK(custom_pid_injection_index(out, n) == 1);
+    CHECK(!strcmp(out[1].unit, "mg/cyc") && !strcmp(out[1].header, "7E0"));
+    out[2].diesel_cylinders = 4;
+    CHECK(custom_pid_injection_index(out, n) == -1);
     unlink(path);
     unlink("/tmp/carmind_test_pids.example.csv");
 }
@@ -359,6 +390,37 @@ static void test_econ(void)
     CHECK(econ_fuel_lph(false, 0, false, 0, false, 0, 0, true, 250.0f, &src) < 0);                    /* absurd model value */
     CHECK(!strcmp(fuel_src_name(FUEL_MAF), "maf") && !strcmp(fuel_src_name(FUEL_NONE), ""));
 
+    /* Four-stroke engine: five cylinders, 2000 rpm and 10 mg per cylinder cycle = 3 kg/h. */
+    CHECK(near(econ_diesel_injection_lph(10, 2000, 5), 3000.0 / 832, 0.0001));
+    CHECK(near(econ_diesel_injection_lph(25, 2500, 4), 7500.0 / 832, 0.0001));
+    CHECK(econ_diesel_injection_lph(0, 2000, 5) == 0);
+    CHECK(econ_diesel_injection_lph(10, 0, 5) == 0);
+    CHECK(econ_diesel_injection_lph(-1, 2000, 5) < 0);
+    CHECK(econ_diesel_injection_lph(NAN, 2000, 5) < 0);
+    CHECK(econ_diesel_injection_lph(10, INFINITY, 5) < 0);
+    CHECK(econ_diesel_injection_lph(301, 2000, 5) < 0);
+    CHECK(econ_diesel_injection_lph(10, 12001, 5) < 0);
+    CHECK(econ_diesel_injection_lph(10, 2000, 0) < 0);
+    CHECK(econ_diesel_injection_lph(10, 2000, 17) < 0);
+    CHECK(econ_injection_pair_fresh(true, true, 1000, 1200, 3000));
+    CHECK(!econ_injection_pair_fresh(true, true, 1000, 1200, 3001));
+    CHECK(!econ_injection_pair_fresh(false, true, 1000, 1200, 1300));
+    CHECK(!econ_injection_pair_fresh(true, false, 1000, 1200, 1300));
+    CHECK(econ_injection_pair_fresh(true, true, UINT32_MAX-100, UINT32_MAX-50, 100));
+    econ_in_t inj = {.fuel_type = 4, .injection_ok = true, .injection_lph = 3.6f,
+                    .maf_ok = true, .maf_gps = 14.5f, .lambda_ok = true, .lambda = 1.0f,
+                    .model_ok = true, .model_lph = 2.0f, .prefer = FUEL_MODEL};
+    CHECK(econ_fuel_pick(&inj, &src) == 3.6f && src == FUEL_INJECTION);
+    inj.rate_ok = true; inj.rate_lph = 2.5f;
+    CHECK(econ_fuel_pick(&inj, &src) == 2.5f && src == FUEL_PID);
+    inj.rate_ok = false; inj.injection_ok = false;
+    CHECK(econ_fuel_pick(&inj, &src) > 0 && src == FUEL_MAF);
+    inj.injection_ok = true; inj.injection_lph = NAN; inj.lambda_ok = false;
+    CHECK(econ_fuel_pick(&inj, &src) == 2.0f && src == FUEL_MODEL);
+    inj.injection_lph = 3.6f; inj.fuel_type = 1;
+    CHECK(econ_fuel_pick(&inj, &src) > 0 && src == FUEL_MAF);
+    CHECK(econ_src_is_estimate(FUEL_INJECTION) && !strcmp(fuel_src_name(FUEL_INJECTION), "inj"));
+    CHECK(FUEL_NONE == 0 && FUEL_PID == 1 && FUEL_MAF == 2 && FUEL_MODEL == 3 && FUEL_PHYS == 4 && FUEL_LEARNED == 5);
     /* trip: 30 km/h for an hour at 2.5 L/h is 30 km on 2.5 L = 12 km/L = 28.2 mpg US = 33.9 mpg UK */
     econ_trip_t t; econ_reset(&t);
     CHECK(econ_trip_kpl(&t) < 0);
