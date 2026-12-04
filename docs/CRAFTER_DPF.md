@@ -17,6 +17,8 @@ These are application messages, not CAN frames. Do not use the separately identi
 
 | Group (decimal) | Cell | Candidate signal | Format/parameter (hex) | Nominal quantization |
 | --- | ---: | --- | --- | --- |
+| 67 | 1 | Pre-turbo temperature candidate | 05 3C | 6 °C display step |
+| 67 | 2 | Pre-DPF model/selected temperature candidate | 05 3C | 6 °C display step |
 | 67 | 3 | Differential pressure | 71 FF | 2.5 hPa |
 | 67 | 4 | Differential-pressure sensor offset | 71 FF | 2.5 hPa |
 | 68 | 1 | Maximum soot-load ratio | 17 65 | 100/255 percentage points |
@@ -31,7 +33,10 @@ These are application messages, not CAN frames. Do not use the separately identi
 | 73 | 2 | Distance since regeneration | 5C 0A | 10 km |
 | 73 | 3 | Time since regeneration | 08 78 | 10000/14 s (about 11.9 min) |
 | 73 | 4 | Maximum soot-load ratio | 17 65 | 100/255 percentage points |
+| 75 | 1 | Pre-turbo temperature candidate (same source as 67.1) | 05 3C | 6 °C display step |
+| 75 | 2 | Pre-DPF temperature candidate | 05 3C | 6 °C display step |
 | 75 | 3 | Maximum soot-load ratio | 17 65 | 100/255 percentage points |
+| 75 | 4 | Post-DPF temperature candidate | 05 3C | 6 °C display step |
 
 The maximum soot-load ratio is not a soot mass in grams. The distance and time candidates are coarse counters. In particular, they are not enough to determine the exact end time of a regeneration. Neither these values nor a DPF warning flag establish whether active regeneration is happening. The fuel-volume accumulator is integrated from an ECU fuel-consumption variable and reset by a DPF counter-reset condition. It is not a measurement of additional fuel caused by regeneration, and the precise reset event has not yet been established. The cumulative timer is not necessarily the duration of a current or completed regeneration. The lock-counter and reset-status bytes have no inferred flag semantics.
 
@@ -86,3 +91,21 @@ Receive-filter setup/restore failures invalidate affected values. The test harne
 The separate [regeneration-focused BA/5176 example](../examples/crafter-ba5176.regen.custom_pids.example.csv) keeps the original eight-slot limit. It replaces the learned ash-load ratio and pressure-offset display slots with two raw control masks, Therm ctl bits and Therm shft bits, derived from the same group 69 reply. Each mask is 0–3 (bit 0, bit 1, or both). The four distinct read-only queries are groups 69, 68, 67 and 73. The earlier three-query profile is unchanged. Choose one only after confirming the ECU and validating the real adapter and measurements. Both remain disabled by default.
 
 No firmware code change is necessary: the existing guarded custom-PID reader and formula evaluator handle the two masks. All 256 possible status-byte values are tested, including FF as a valid bitfield, not a saturation indicator. Incorrect or incomplete signatures invalidate the readings. Neither profile is a regeneration controller, and the alternative does not establish a definitive burning/not-burning state. Live acceptance must compare group 69, group 70 and independently identified natural regeneration events; do not trigger a regeneration for this test.
+
+## Exhaust temperatures and phase evidence
+
+The original BA/5176 group tables and integer encoders agree on both calibration pages for the five temperature cells above. Their signed internal raw values are encoded as clamp(trunc(167*x/10000)+54,0,255). Four distinct runtime cells were matched to corresponding 383309 writers. The input to 67.2 follows a different selected/model calculation path than 75.2; do not assume these two values are interchangeable. The private reference metadata did not establish the physical raw temperature unit.
+
+[Autologic's VAG DPF measuring tables](https://static.autologic.com/uploads/February/Friday%20Fault%20to%20Fix%20no.%2014%20-%20DPF%20light%20on%20-%20Measuring%20Tables%20%28VAG%29.pdf) independently identify the sensor positions for groups 67 and 75. The conventional [VAG measurement format 05](https://gist.github.com/mnaberez/453fb349a9a46283ac4f789181b792ac) displays 0.1*A*(B-100) degrees Celsius. For parameter A=60 this is 6*(B-100) degrees Celsius. This is a cross-referenced display conversion, not a separately verified physical calibration. The decoder returns that candidate display value and the encoder's internal raw bounds separately, and does not invent a physical temperature interval. Codes 00 and FF suppress the display value because the encoder clips them. Actual sensor positions, substitutes, faults and scale require independent validation. The generic references are not proof of BA/5176-specific thermal thresholds.
+
+The new [thermal profile](../examples/crafter-ba5176.thermal.custom_pids.example.csv) includes three EGT estimates, two control masks, soot ratio, pressure difference and distance since regeneration. Eight existing slots use four distinct read-only requests (69, 75, 67, 73); the earlier two profiles are retained. The firmware already supports the formulas and validation patterns. No profile is automatically loaded.
+
+The offline tool crafter_regen_timeline.py accepts paired application-layer replies from an independently identified BA/5176 ECU. CSV columns are control_time_s,temperature_time_s,reply69_hex,reply75_hex. Both timestamp columns must increase strictly and use the same time base. Supply limits appropriate to the recorded sampling cadence; no default synchronization tolerance is assumed.
+
+~~~sh
+python3 tools/crafter_regen_timeline.py capture.csv --max-pair-skew-s 0.5 --max-gap-s 2
+~~~
+
+The example timing limits are not vehicle specifications. Output is one JSON record per input pair. It reports separately the raw control word, control-mask evidence, candidate temperatures and trends in the DPF temperature pair and soot code. A malformed, negative, truncated or over-skewed reply produces an unavailable observation. Missing or clipped temperature values prevent temperature-trend inference. A gap or invalid pair breaks trend continuity. The trend criterion of two temperature display steps (12 °C) and two soot codes is a conservative analysis choice, not a factory control threshold.
+
+Control bits plus rising temperatures support warming evidence; falling temperatures after the control bits clear support cooling evidence. Shifted and simultaneous masks are kept distinct. Soot-code decrease is only evidence of a change in the ECU's modeled load, not a direct measurement of oxidation. A zero status word does not establish that no passive regeneration occurs. The original stage-to-word mapping [0,1,2,4,2,0,1] is not injective and is further mediated by the EGT state machine; therefore exact internal stage or successful combustion cannot be inferred. The analysis leaves regeneration_active unknown and never issues vehicle commands. Confirm the stages against independently documented measurements from naturally occurring regeneration before implementing a categorical live indicator.

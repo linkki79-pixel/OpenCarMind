@@ -18,6 +18,7 @@ class Field:
     unit: str
     signed: bool = False
     raw_only: bool = False  # keep status/counter bytes separate from engineering estimates
+    temperature_display: bool = False  # conventional VAG 05 3C displayed value; raw physical scale unverified
 
 
 SOOT = Field("max_soot_ratio", 0x17, 101, 255, 0, Fraction(1, 100), "%")
@@ -35,12 +36,21 @@ COUNTER_RESET = Field("counter_reset_status", 0x30, 0, 10000, 0, Fraction(1), ""
 EGT_BYTES = tuple(Field(f"egt_status_byte_{shift}", 0x10, 255, 0, shift,
                         Fraction(1), "", raw_only=True) for shift in (24,16,8,0))
 
-GROUPS = {67: {3: PRESSURE, 4: PRESSURE_OFFSET},
+PRE_TURBO = Field("pre_turbo_temperature_candidate", 5,60,167,54,Fraction(1),"C",True,
+                  temperature_display=True)
+PRE_DPF_MODEL = Field("pre_dpf_model_temperature_candidate", 5,60,167,54,Fraction(1),"C",True,
+                     temperature_display=True)
+PRE_DPF = Field("pre_dpf_temperature_candidate", 5,60,167,54,Fraction(1),"C",True,
+                temperature_display=True)
+POST_DPF = Field("post_dpf_temperature_candidate", 5,60,167,54,Fraction(1),"C",True,
+                 temperature_display=True)
+
+GROUPS = {67: {1: PRE_TURBO, 2: PRE_DPF_MODEL, 3: PRESSURE, 4: PRESSURE_OFFSET},
           68: {1: SOOT, 2: ASH, 3: ASH_LEARNED},
           69: dict(enumerate(EGT_BYTES,1)),
           70: {1: EGT_BYTES[3], 2: REGEN_TIMER, 3: REGEN_LOCK_COUNT, 4: COUNTER_RESET},
           73: {1: FUEL_ACCUMULATOR, 2: DISTANCE, 3: TIME, 4: SOOT},
-          75: {3: SOOT}}
+          75: {1: PRE_TURBO, 2: PRE_DPF, 3: SOOT, 4: POST_DPF}}
 
 
 # Full BA/5176 response layouts traced on both calibration pages.
@@ -145,6 +155,13 @@ def decode_group(group, payload):
             code = triple[2]
             if f.raw_only:
                 cell.update(name=f.name, status="raw_status_candidate", code=code)
+            elif f.temperature_display:
+                lo, hi = raw_interval(f, code)
+                cell.update(name=f.name, unit="C", status="static_temperature_candidate",
+                            code=code, display_c=6*(code-100) if 0 < code < 255 else None,
+                            nominal_step_c=6, raw_lower=lo, raw_upper=hi,
+                            lower_clipped=code==0, upper_clipped=code==255,
+                            physical_raw_scale_verified=False)
             else:
                 lo, hi = raw_interval(f, code)
                 cell.update(name=f.name, unit=f.unit, status="static_candidate",

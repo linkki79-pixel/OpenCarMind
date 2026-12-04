@@ -313,6 +313,47 @@ static void test_crafter_regen_profile(void)
     CHECK(!custom_pid_decode(&pids[0],body,23,&low));
 }
 
+static void test_crafter_thermal_profile(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n = custom_pids_load("../../examples/crafter-ba5176.thermal.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n == 8);
+    if (n != 8) return;
+    unsigned queries=0;
+    for (size_t j=0;j<n;j++) {
+        uint8_t mask=custom_pid_query_mask(pids,n,j);
+        if (!(mask & ((1u<<j)-1))) queries++;
+        CHECK(mask==(j<2?0x03:j<6?0x3C:j==6?0x40:0x80));
+        CHECK(pids[j].reply_bytes==26 && !pids[j].diesel_cylinders);
+        CHECK(!strcmp(pids[j].header,"7E0") && !strcmp(pids[j].reply_header,"7E8"));
+        CHECK(custom_pid_pattern_valid(pids[j].reply_pattern,24));
+    }
+    CHECK(queries==4);
+    uint8_t body[24];
+    float v;
+    const char *response="614B053CD8053CC8176540053CCE250000250000250000250000";
+    CHECK(elm_reply_data(response,"614B",26,body,sizeof body)==24);
+    CHECK(custom_pid_decode(&pids[2],body,24,&v) && NEAR(v,696));
+    CHECK(custom_pid_decode(&pids[3],body,24,&v) && NEAR(v,600));
+    CHECK(custom_pid_decode(&pids[4],body,24,&v) && NEAR(v,636));
+    CHECK(custom_pid_decode(&pids[5],body,24,&v) && NEAR(v,64.5f*100/255));
+    /* All temperature codes, including subzero displayed values, except clipped endpoints. */
+    for(unsigned code=0;code<256;code++) {
+        body[2]=body[5]=body[11]=(uint8_t)code;
+        for(size_t j=2;j<5;j++) {
+            bool ok=custom_pid_decode(&pids[j],body,24,&v);
+            CHECK(ok==(code>0 && code<255));
+            if(ok) CHECK(NEAR(v,6.0f*((float)code-100)));
+        }
+    }
+    body[2]=255;body[5]=200;body[11]=206;
+    CHECK(!custom_pid_decode(&pids[2],body,24,&v));
+    CHECK(custom_pid_decode(&pids[3],body,24,&v) && NEAR(v,600));
+    CHECK(custom_pid_decode(&pids[4],body,24,&v) && NEAR(v,636));
+    body[3]=0x25;
+    for(size_t j=2;j<6;j++) CHECK(!custom_pid_decode(&pids[j],body,24,&v));
+}
+
 static void test_dtc_decode(void)
 {
     const uint8_t raw[] = {0x03, 0x00, 0x01, 0x71, 0x42, 0x02, 0xC1, 0x23, 0x00, 0x00};
@@ -888,6 +929,7 @@ int main(void)
     test_elm_filter();
     test_crafter_profile();
     test_crafter_regen_profile();
+    test_crafter_thermal_profile();
     test_dtc_decode();
     test_fault_engine();
     test_ecu_select();
