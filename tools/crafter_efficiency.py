@@ -91,7 +91,7 @@ def analyze(rows, max_age_s, density_kg_l, lhv_mj_kg, min_power_kw):
                     result["apparent_fuel_g_per_kwh"]=f*density_kg_l*1000/power
                     result["apparent_energy_ratio"]=ratio
             yield result
-        else:
+        elif canid not in ("212","218","418"):
             raise ValueError(f"{where}: unsupported replay row {canid}")
 
 

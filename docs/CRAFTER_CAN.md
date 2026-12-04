@@ -111,3 +111,36 @@ python3 tools/crafter_efficiency.py decoded.csv --max-age-s 0.1 --density-kg-l 0
 ~~~
 
 For each 608 fuel observation, only preceding RPM and torque observations within the stated age are considered. Invalid readings are barriers. A signed power candidate may be reported for negative torque; apparent fuel-per-kWh and energy ratio are only reported for sufficient positive power and positive fuel with a valid BA layout. Power is torque * RPM * 2*pi / 60000 in kW. Fuel energy rate is volume rate * density * LHV / 3.6 in kW, and apparent g/kWh is mass flow in g/h divided by candidate kW. An energy ratio above one is rejected, not clamped. These are sample-wise estimates, not integrated trip efficiency, calibrated brake-specific fuel consumption, wheel power or measured engine efficiency. The same ECU model supplies both torque and fuel, so agreement is not independent evidence. The software does not train a model or modify any control parameter. Causal alignment and all invalid paths are exercised with synthetic captures, including C replay through the Python calculation.
+
+## Shiftmatic passive CAN evidence
+
+The BA/5176 engine receiver has separate standard eight-byte descriptors for 218 (incoming torque-request/status), 418 (incoming supplementary gearbox status) and 212 (outgoing engine torque/status). A static audit ties the receiver's actual-gear, target-gear and clutch-state outputs to reference measurement metadata FrmMng_stGear, FrmMng_numGearDes and FrmMng_stClth. No matching ordinary engine measurement descriptor for these three RAM variables was found. This is not a trace of J514's own firmware or proof of its reception of engine messages.
+
+| CAN ID | Data bytes (zero-based) | Static interpretation |
+| --- | --- | --- |
+| 218 | 0–1 | Low 13 bits: requested torque; D0 bits 7/6/5: toggle/minimum/maximum flags |
+| 218 | 2 | Target gear (high nibble), actual gear (low nibble) |
+| 218 | 3 | Clutch-state mask E0, shift/manual bit candidates |
+| 218 | 5 bit 7 | Even parity covering the complete 16-bit request word |
+| 418 | 2 | Transmission temperature byte, FF unavailable |
+| 418 | 4 | Supplementary target/actual gear nibbles |
+| 212 | 2–3, 4–5, 6–7 | Three torque words with low-13-bit scaling |
+| 212 | 6 bits 6/5 | Raw request acknowledgement/enable bits |
+
+The engine receiver selects either 218 D2 or 418 D4 according to its internal transmission configuration and message availability. Both nibbles are separately dispatched through gear calibration tables; code FF at byte level is treated as unavailable. Both pages support ordinary forward gear-code mapping, but some internal table entries are flags or aliases, not gear numbers. The offline replay retains both sources and every raw nibble. It labels only common neutral, 1–6 and reverse code 11 as gear candidates, cross-referenced to the public [W211 CAN matrix](https://github.com/rnd-ash/mb-w211-pc/blob/main/can_spec_canc.txt). Other codes are not converted to ordinary gears. No automatic source selection or physical gear-completion claim is made.
+
+Clutch state is decoded exactly as the BA receiver's D3 high-bit mapping: 20→10, 40→01, 80→04, A0→08, C0→02, all other masks→80 (hex). The comparative [Mercedes CAN C descriptions](https://github.com/rnd-ash/W203-canbus/blob/master/DAT_TRANSLATOR/DECODED/w211_w219%20CAN%20C%20ENGLISH.txt) associate the three single bits with closed/open/slipping indications. The BA metadata corroborates that the resulting variable is clutch state, but the physical meaning of mixed states and behavior of this J514 require independent confirmation. Keep raw/mapped values rather than inventing a clutch travel or torque. D3 bit 1 and bit 0 of 218 and D3 bit 5 of 418 are shift/manual status candidates based on the comparative matrix, not independently verified actual shift transitions.
+
+The torque request parity check is the XOR parity of all 16 bits of D0–D1 together with D5 bit 7. It does NOT cover the gear or clutch data. The receiver also monitors the changing toggle bit and other state conditions. The offline decoder reports nominal wire torque 0.25*raw13 - 500 Nm and BA's integer-decoded candidate (floor(raw13*25/10)-5000)/10 Nm; their rounding may differ by 0.05 Nm. It emits neither numeric request for no request flag, parity failure, simultaneous min/max flags, reserved 1FFF or conservative ceiling 1FFE. This classification is not the ECU's complete accept/reject state machine. A valid number does not demonstrate that the ECU accepted or applied it. The 212 torque fields are separately preserved with candidate labels from the comparative matrix. Its D6 bits are independent of numeric-word validity; the original ECU derives them using internal request flags and torque comparisons. They are not definitive acknowledgement of any individual observed frame.
+
+418 D2 is converted in the BA receiver to 2231+10*raw in tenths of kelvin with an internal clamp and FF fallback. This supports candidate display raw-50 degrees C, consistent with the comparative temperature description; no vehicle measurement has confirmed the sensor's physical identity. The decoder rejects FF rather than substituting the internal fallback.
+
+The expanded replay retains all prior CSV columns, adds the three frame types and new shift fields at the end, and keeps fields of other frame types blank. No transport is added. All 65536 request words with both parity bit settings (131072 combinations), all 256 gear/clutch/temperature codes, and malformed/non-classic frame conditions are exercised by the host tests. Existing CAN/fuel/efficiency tools retain compatibility; efficiency analysis ignores the three additional frame types rather than treating a requested torque as output torque.
+
+For an offline review of a closed decoded capture:
+
+~~~sh
+python3 tools/crafter_shift_review.py decoded.csv --max-age-s 0.1 --max-gap-s 0.2
+~~~
+
+Both time limits are operator-supplied analysis parameters, not factory timing thresholds. The review rechecks the relevant decoded fields against the raw frame, compares 218 and 418 observations at most once per pair, reports disagreement and unknown codes, records gear-code changes within each individual source, and counts the 218 toggle transitions and gaps. Invalid/unmapped gear codes and excessive gaps break per-source transition continuity. It reports 212 response bits following a preceding fresh eligible 218 request; the association is temporal, not proof of causal acknowledgement. Missing/stale observations are counted separately. No shifts are declared physically completed. Exit 0 means at least one of each frame type, not a passed vehicle test. Exit 1 means missing frame coverage; exit 2 means invalid input. Synthetic captures exercise the same C decoder and Python analysis. No ECU write, active transmission, runtime board change, or J514 diagnosis is implied.

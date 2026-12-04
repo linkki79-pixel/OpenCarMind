@@ -821,6 +821,69 @@ static void test_crafter_can(void)
           !out.status_matches_ba_layout && !out.dpf_text_bit && !out.heater_request_bit);
 }
 
+static void test_crafter_shiftmatic_can(void)
+{
+    crafter_can_sample_t out;
+    uint8_t data[8]={0};
+    /* Exhaustive request words with both parity bit values. */
+    bool complete=true;
+    for(unsigned w=0;w<65536;w++){
+        unsigned ones=0;
+        for(unsigned j=0;j<16;j++)if(w&(1u<<j))ones++;
+        for(unsigned p=0;p<2;p++){
+            data[0]=(uint8_t)(w>>8);data[1]=(uint8_t)w;data[5]=(uint8_t)(p<<7);
+            bool min=(w&0x4000)!=0,max=(w&0x2000)!=0,parity=((ones+p)%2)==0;
+            unsigned v=w&0x1FFF;
+            crafter_request_state_t expected=!min&&!max?CRAFTER_REQUEST_NONE:
+                !parity?CRAFTER_REQUEST_BAD_PARITY:v==0x1FFF?CRAFTER_REQUEST_UNAVAILABLE:
+                min&&max?CRAFTER_REQUEST_CONFLICT:v==0x1FFE?CRAFTER_REQUEST_CEILING:
+                min?CRAFTER_REQUEST_MIN:CRAFTER_REQUEST_MAX;
+            bool valid=expected==CRAFTER_REQUEST_MIN||expected==CRAFTER_REQUEST_MAX;
+            bool ok=crafter_ba_can_decode(0x218,false,false,data,8,&out);
+            if(!ok||out.kind!=CRAFTER_CAN_SHIFT_REQUEST||out.raw[0]!=w||
+                out.torque_min_flag!=min||out.torque_max_flag!=max||out.torque_toggle!=((w&0x8000)!=0)||
+                out.torque_parity_ok!=parity||out.request_state!=expected||
+                out.valid_mask!=(valid?3:0)||out.candidate_mask!=(valid?3:0)||
+                (valid && (fabsf(out.value[0]-(v*0.25f-500))>0.0001f||
+                fabsf(out.value[1]-((int)(v*25u/10u)-5000)*0.1f)>0.0001f)))complete=false;
+        }
+    }
+    CHECK(complete);
+    /* All gear bytes and all clutch/shift bytes, independent of torque parity. */
+    const uint8_t clutch_map[]={0x80,0x10,0x01,0x80,0x04,0x08,0x02,0x80};
+    memset(data,0,sizeof data);
+    for(unsigned v=0;v<256;v++){
+        data[2]=(uint8_t)v;data[3]=(uint8_t)v;
+        CHECK(crafter_ba_can_decode(0x218,false,false,data,8,&out)&&
+              out.target_gear_raw==(v>>4)&&out.actual_gear_raw==(v&15)&&
+              out.clutch_mask_raw==(v&0xE0)&&out.clutch_ecu_state==clutch_map[v>>5]&&
+              out.shift_bit_candidate==((v&2)!=0)&&out.manual_bit_candidate==((v&1)!=0));
+        data[4]=(uint8_t)v;
+        CHECK(crafter_ba_can_decode(0x418,false,false,data,8,&out)&&
+              out.kind==CRAFTER_CAN_SHIFT_STATUS&&out.target_gear_raw==(v>>4)&&out.actual_gear_raw==(v&15)&&
+              out.shift_bit_candidate==((v&0x20)!=0)&&out.gearbox_temp_raw==v&&
+              out.valid_mask==(v==255?0:1)&&out.candidate_mask==(v==255?0:1)&&
+              (v==255||out.value[0]==(float)((int)v-50)));
+    }
+    /* 212 three independent words and acknowledgement flags. */
+    const uint8_t engine[]={0x07,0xD0,0x2A,0xF0,0x0C,0x80,0x67,0xD0};
+    CHECK(crafter_ba_can_decode(0x212,false,false,engine,8,&out)&&
+          out.kind==CRAFTER_CAN_ENGINE_REQUESTS&&out.raw[3]==2000&&
+          out.valid_mask==7&&out.candidate_mask==7&&
+          out.value[0]==200&&out.value[1]==300&&out.value[2]==0&&out.egs_ack_bit&&out.egs_enable_bit);
+    memcpy(data,engine,8);data[6]=0xFF;data[7]=0xFF;
+    CHECK(crafter_ba_can_decode(0x212,false,false,data,8,&out)&&out.valid_mask==3&&
+          out.egs_ack_bit&&out.egs_enable_bit);
+    for(unsigned j=0;j<3;j++){
+        const unsigned id[]={0x212,0x218,0x418};
+        CHECK(!crafter_ba_can_decode(id[j],false,false,data,7,&out)&&out.kind==CRAFTER_CAN_NONE);
+        CHECK(!crafter_ba_can_decode(id[j],true,false,data,8,&out)&&out.kind==CRAFTER_CAN_NONE);
+        CHECK(!crafter_ba_can_decode(id[j],false,true,data,8,&out)&&out.kind==CRAFTER_CAN_NONE);
+    }
+    CHECK(crafter_ba_can_decode(0x308,false,false,data,8,&out)&&
+          !out.egs_ack_bit&&!out.egs_enable_bit&&!out.clutch_mask_raw&&!out.gearbox_temp_raw);
+}
+
 static void test_econ(void)
 {
     /* units from where the board is: Wi-Fi country first, time zone only for the unambiguous UK */
@@ -1092,6 +1155,7 @@ int main(void)
     test_adapter_profiles();
     test_econ();
     test_crafter_can();
+    test_crafter_shiftmatic_can();
     test_obd_fresh();
     test_pattern();
     test_formula();

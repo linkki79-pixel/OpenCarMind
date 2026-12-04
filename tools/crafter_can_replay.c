@@ -55,7 +55,7 @@ static int parse_line(const char *line, const char *channel, double *time, unsig
         data[i] = (uint8_t)v;
     }
     /* Real captures also contain valid short frames for other CAN IDs. */
-    if (*id != 0x308 && *id != 0x312 && *id != 0x608) return 0;
+    if (*id != 0x308 && *id != 0x312 && *id != 0x608 && *id != 0x212 && *id != 0x218 && *id != 0x418) return 0;
     if (digits != 16) return -1;
     *time = t;
     return 1;
@@ -64,6 +64,46 @@ static int parse_line(const char *line, const char *channel, double *time, unsig
 static void field(const crafter_can_sample_t *s, unsigned i)
 {
     if (s->valid_mask & (1u << i)) printf("%.2f", (double)s->value[i]);
+}
+
+/* Keep all raw gear codes, but only label common six-speed/neutral/reverse
+ * candidates. The enum is a public comparative matrix, not J514 calibration. */
+static const char *gear_label(unsigned v)
+{
+    static const char *const labels[]={"N","1","2","3","4","5","6"};
+    if(v<7)return labels[v];
+    return v==11?"R":"";
+}
+
+static void shift_fields(const crafter_can_sample_t *s)
+{
+    bool a=s->kind==CRAFTER_CAN_ENGINE_REQUESTS;
+    bool b=s->kind==CRAFTER_CAN_SHIFT_REQUEST;
+    bool c=s->kind==CRAFTER_CAN_SHIFT_STATUS;
+    /* Three 212 torque candidates and two raw response bits. */
+    for(unsigned j=0;j<3;j++){putchar(',');if(a)field(s,j);}
+    putchar(',');if(a)printf("%d",s->egs_ack_bit);
+    putchar(',');if(a)printf("%d",s->egs_enable_bit);
+    /* 218 request, flags, parity and state. */
+    putchar(',');if(b)field(s,0);
+    putchar(',');if(b)field(s,1);
+    putchar(',');if(b)printf("%d",s->torque_toggle);
+    putchar(',');if(b)printf("%d",s->torque_min_flag);
+    putchar(',');if(b)printf("%d",s->torque_max_flag);
+    putchar(',');if(b)printf("%d",s->torque_parity_ok);
+    static const char *const states[]={"none","min","max","conflict","bad_parity","unavailable","ceiling"};
+    putchar(',');if(b)fputs(states[s->request_state],stdout);
+    /* Gear fields remain raw and candidate-labelled even if torque parity fails. */
+    putchar(',');if(b||c)printf("%u",s->target_gear_raw);
+    putchar(',');if(b||c)printf("%u",s->actual_gear_raw);
+    putchar(',');if(b||c)fputs(gear_label(s->target_gear_raw),stdout);
+    putchar(',');if(b||c)fputs(gear_label(s->actual_gear_raw),stdout);
+    putchar(',');if(b)printf("%02X",s->clutch_mask_raw);
+    putchar(',');if(b)printf("%02X",s->clutch_ecu_state);
+    putchar(',');if(b||c)printf("%d",s->shift_bit_candidate);
+    putchar(',');if(b)printf("%d",s->manual_bit_candidate);
+    putchar(',');if(c)printf("%u",s->gearbox_temp_raw);
+    putchar(',');if(c)field(s,0);
 }
 
 int main(int argc, char **argv)
@@ -75,11 +115,16 @@ int main(int argc, char **argv)
     const char *channel = argv[1];
     char line[512];
     size_t rows = 0, ignored = 0, malformed = 0, backwards = 0;
-    double last[4] = {0};
-    bool seen[4] = {false};
+    double last[CRAFTER_CAN_KIND_COUNT] = {0};
+    bool seen[CRAFTER_CAN_KIND_COUNT] = {false};
     puts("time_s,can_id,data_hex,interval_s,rpm,torque_static_nm,torque_max_atl_nm,"
          "torque_max_nm,torque_min_nm,fuel_lph_candidate,status_d7_hex,"
-         "dpf_text_bit_candidate,heater_request_bit_candidate,status_matches_ba_layout");
+         "dpf_text_bit_candidate,heater_request_bit_candidate,status_matches_ba_layout,"
+         "driver_torque_nm_candidate,alternate_driver_torque_nm_candidate,esp_torque_nm_candidate,"
+         "egs_ack_bit,egs_enable_bit,egs_request_nm_candidate,egs_ecu_decoded_nm_candidate,egs_toggle,egs_min_flag,egs_max_flag,"
+         "egs_parity_ok,egs_request_state,target_gear_raw,actual_gear_raw,target_gear_candidate,"
+         "actual_gear_candidate,clutch_mask_hex,clutch_ecu_state_hex,shift_bit_candidate,"
+         "manual_bit_candidate,gearbox_temp_raw,gearbox_temp_c_candidate");
     while (fgets(line, sizeof line, stdin)) {
         if (!strchr(line, '\n') && !feof(stdin)) {
             int c;
@@ -117,6 +162,7 @@ int main(int argc, char **argv)
             if (s.status_matches_ba_layout) printf("%d,%d,1", s.dpf_text_bit, s.heater_request_bit);
             else printf(",,0");
         } else printf(",,,,");
+        shift_fields(&s);
         putchar('\n');
         rows++;
     }
