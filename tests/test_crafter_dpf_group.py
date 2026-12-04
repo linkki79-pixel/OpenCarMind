@@ -24,7 +24,8 @@ def encode(field, raw):
 
 class DpfGroupTest(unittest.TestCase):
     def test_inverse_every_wire_value(self):
-        for f in (dpf.SOOT, dpf.ASH, dpf.DISTANCE, dpf.TIME, dpf.PRESSURE):
+        for f in (dpf.SOOT, dpf.ASH, dpf.DISTANCE, dpf.TIME, dpf.PRESSURE,
+                  dpf.PRESSURE_OFFSET, dpf.ASH_LEARNED, dpf.FUEL_ACCUMULATOR, dpf.REGEN_TIMER):
             for code in range(256):
                 lo, hi = dpf.raw_interval(f, code)
                 if lo is not None:
@@ -40,14 +41,18 @@ class DpfGroupTest(unittest.TestCase):
         soot, ash, other, empty = result["cells"]
         self.assertAlmostEqual(soot["nominal_step"], 100/255)
         self.assertEqual((ash["minimum"], ash["maximum"]), (80, 80.9))
-        self.assertEqual(other["status"], "unmapped")
+        self.assertEqual(other["name"], "learned_ash_load_ratio")
+        self.assertEqual(other["status"], "static_candidate")
         self.assertEqual(empty["status"], "unmapped")
         self.assertIsNone(result["regeneration_active"])
         self.assertFalse(result["vehicle_validated"])
 
     def test_group_73(self):
         result = dpf.decode_group(73, bytes.fromhex("131B10 5C0A0C 087805 176500"))
-        dist, time, soot = result["cells"][1:]
+        fuel, dist, time, soot = result["cells"]
+        self.assertEqual(fuel["name"], "dpf_fuel_accumulator")
+        self.assertEqual((fuel["minimum"], fuel["maximum"]), (4.33, 4.59))
+        self.assertAlmostEqual(fuel["nominal_step"], 10/37)
         self.assertEqual((dist["minimum"], dist["maximum"]), (120, 129.999))
         self.assertEqual((time["minimum"], time["maximum"]), (3572, 4285))
         self.assertEqual(soot["minimum"], 0)
@@ -73,11 +78,35 @@ class DpfGroupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             dpf.decode_group(68, bytes.fromhex("17657F 080B50 250000 250000"))
         with self.assertRaises(ValueError):
-            dpf.decode_group(70, bytes(12))
+            dpf.decode_group(69, bytes(12))
         with self.assertRaises(ValueError):
             dpf.decode_group(68, bytes(13))
         with self.assertRaises(ValueError):
             dpf.decode_group(68, bytes(14))
+
+    def test_pressure_offset_and_group70_raw_status(self):
+        result = dpf.decode_group(67, bytes.fromhex("250000 250000 71FF81 71FF7F"))
+        self.assertEqual(result["cells"][2]["name"], "differential_pressure")
+        self.assertEqual(result["cells"][3]["name"], "differential_pressure_offset")
+        self.assertEqual((result["cells"][3]["minimum"], result["cells"][3]["maximum"]), (-4, -3))
+        result = dpf.decode_group(70, bytes.fromhex("250000 3EC303 3000FF 300001"))
+        timer, lock, reset = result["cells"][1:]
+        self.assertEqual((timer["minimum"], timer["maximum"]), (150, 199.99))
+        self.assertEqual(lock["code"], 255)
+        self.assertEqual(reset["code"], 1)
+        for field in (lock, reset):
+            self.assertEqual(field["status"], "raw_status_candidate")
+            self.assertNotIn("minimum", field)
+        self.assertIsNone(result["regeneration_active"])
+
+    def test_all_raw_status_bytes(self):
+        for code in range(256):
+            result = dpf.decode_group(70, bytes((0x25,0,0,0x25,0,0,0x30,0,code,0x30,0,code)))
+            self.assertEqual(result["cells"][2]["code"], code)
+            self.assertEqual(result["cells"][3]["code"], code)
+            self.assertIsNone(result["regeneration_active"])
+        with self.assertRaises(ValueError):
+            dpf.raw_interval(dpf.REGEN_LOCK_COUNT, 0)
 
     def test_cli(self):
         p = subprocess.run([sys.executable, str(SCRIPT), "68", "17657F080A50250000250000"],

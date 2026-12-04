@@ -17,6 +17,7 @@ class Field:
     scale: Fraction
     unit: str
     signed: bool = False
+    raw_only: bool = False  # keep status/counter bytes separate from engineering estimates
 
 
 SOOT = Field("max_soot_ratio", 0x17, 101, 255, 0, Fraction(1, 100), "%")
@@ -24,8 +25,18 @@ ASH = Field("ash_mass", 0x08, 10, 1000, 0, Fraction(1, 10), "g")
 DISTANCE = Field("distance_since_regeneration", 0x5C, 10, 1, 0, Fraction(1, 1000), "km")
 TIME = Field("time_since_regeneration", 0x08, 120, 14, 0, Fraction(1), "s")
 PRESSURE = Field("differential_pressure", 0x71, 255, 4000, 128, Fraction(1), "hPa", True)
-GROUPS = {67: {3: PRESSURE}, 68: {1: SOOT, 2: ASH},
-          73: {2: DISTANCE, 3: TIME, 4: SOOT}, 75: {3: SOOT}}
+PRESSURE_OFFSET = Field("differential_pressure_offset", 0x71, 255, 4000, 128, Fraction(1), "hPa", True)
+ASH_LEARNED = Field("learned_ash_load_ratio", 0x17, 101, 255, 0, Fraction(1, 100), "%")
+FUEL_ACCUMULATOR = Field("dpf_fuel_accumulator", 0x13, 27, 370, 0, Fraction(1, 100), "L")
+REGEN_TIMER = Field("regen_max_timer_sum", 0x3E, 195, 2, 0, Fraction(1, 100), "s")
+REGEN_LOCK_COUNT = Field("regen_lock_counter", 0x30, 0, 0, 0, Fraction(1), "", raw_only=True)
+COUNTER_RESET = Field("counter_reset_status", 0x30, 0, 10000, 0, Fraction(1), "", raw_only=True)
+
+GROUPS = {67: {3: PRESSURE, 4: PRESSURE_OFFSET},
+          68: {1: SOOT, 2: ASH, 3: ASH_LEARNED},
+          70: {2: REGEN_TIMER, 3: REGEN_LOCK_COUNT, 4: COUNTER_RESET},
+          73: {1: FUEL_ACCUMULATOR, 2: DISTANCE, 3: TIME, 4: SOOT},
+          75: {3: SOOT}}
 
 
 def ceildiv(n, d):
@@ -40,6 +51,8 @@ def raw_interval(field, code):
     """
     if not 0 <= code <= 255:
         raise ValueError("wire code out of range")
+    if field.raw_only or field.multiplier <= 0:
+        raise ValueError("raw status bytes have no physical interval")
     y = code - field.offset
     m = field.multiplier
     if y > 0:
@@ -78,12 +91,15 @@ def decode_group(group, payload):
             if tuple(triple[:2]) != (f.fmt, f.param):
                 raise ValueError(f"group {group} field {pos + 1}: unexpected format or parameter")
             code = triple[2]
-            lo, hi = raw_interval(f, code)
-            cell.update(name=f.name, unit=f.unit, status="static_candidate",
-                        code=code, minimum=None if lo is None else float(lo * f.scale),
-                        maximum=None if hi is None else float(hi * f.scale),
-                        lower_clipped=code == 0, upper_clipped=code == 255,
-                        nominal_step=float(Fraction(10000, f.multiplier) * f.scale))
+            if f.raw_only:
+                cell.update(name=f.name, status="raw_status_candidate", code=code)
+            else:
+                lo, hi = raw_interval(f, code)
+                cell.update(name=f.name, unit=f.unit, status="static_candidate",
+                            code=code, minimum=None if lo is None else float(lo * f.scale),
+                            maximum=None if hi is None else float(hi * f.scale),
+                            lower_clipped=code == 0, upper_clipped=code == 255,
+                            nominal_step=float(Fraction(10000, f.multiplier) * f.scale))
         cells.append(cell)
     return {"group": group, "ecu": "074906032BA/5176", "vehicle_validated": False,
             "external_did_verified": False, "regeneration_active": None, "cells": cells}
