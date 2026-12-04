@@ -650,6 +650,57 @@ static void test_crafter_engine_load_profile(void)
     CHECK(custom_pid_injection_index(pids,n)==-1);
 }
 
+/* Group 24 provides both pressures in a single 26-byte read. Verify
+   the actual dashboard CSV through the production parser/formula evaluator. */
+static void test_crafter_dashboard_boost(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n=custom_pids_load("../../examples/crafter-ba5176.dashboard.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==8);if(n!=8)return;
+    const custom_pid_t *p=&pids[6];
+    CHECK(!strcmp(p->name,"Boost rel est")&&!strcmp(p->unit,"bar")&&
+          !strcmp(p->cmd,"2118")&&!strcmp(p->prefix,"6118")&&p->reply_bytes==26);
+    CHECK(!strcmp(p->header,"7E0")&&!strcmp(p->reply_header,"7E8"));
+    CHECK(!p->reply_capture&&!p->diesel_cylinders&&p->diesel_role==CUSTOM_DIESEL_NONE);
+    CHECK(custom_pid_injection_index(pids,n)==-1&&
+          custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_FUEL_PROXY)==-1);
+    /* Two different ambient pressures at the same boost pressure produce
+       different gauge pressures. Equal codes produce zero; preserve vacuum. */
+    const uint8_t sample[]={1,105,96,18,255,98,18,255,96,18,255,176,
+                            16,2,0,16,31,0,37,0,0,37,0,0};
+    uint8_t body[24];memcpy(body,sample,sizeof body);
+    char reply[64];memcpy(reply,"6118",4);
+    for(unsigned j=0;j<24;j++)snprintf(reply+4+2*j,3,"%02X",sample[j]);
+    uint8_t decoded[24];
+    CHECK(elm_reply_data(reply,p->prefix,p->reply_bytes,decoded,sizeof decoded)==24);
+    float v=-99;
+    CHECK(custom_pid_decode(p,decoded,24,&v)&&fabsf(v-78.0f/98.0f)<1e-6f);
+    unsigned accepted=0,rejected=0;
+    for(unsigned ambient=0;ambient<256;ambient++)for(unsigned boost=0;boost<256;boost++){
+        body[5]=(uint8_t)ambient;body[11]=(uint8_t)boost;
+        float actual=-99;
+        bool ok=custom_pid_decode(p,body,24,&actual);
+        bool valid=ambient>0&&ambient<255&&boost>0&&boost<255;
+        CHECK(ok==valid);
+        if(ok){
+            accepted++;
+            CHECK(fabsf(actual-((float)boost-(float)ambient)/98.0f)<1e-6f);
+        }else{rejected++;CHECK(actual==-99);}
+    }
+    CHECK(accepted==64516&&rejected==1020);
+    /* Every fixed byte, including the unselected field signatures and
+       unused placeholders, must be checked, not just pressure bytes. */
+    for(unsigned j=0;j<24;j++){
+        if(j==2||j==5||j==8||j==11||j==14||j==17)continue;
+        memcpy(body,sample,24);body[j]^=1;
+        CHECK(!custom_pid_decode(p,body,24,&v));
+    }
+    CHECK(!custom_pid_decode(p,sample,23,&v));
+    CHECK(elm_reply_data("610B01696012FF6212FF6012FFB0100200101F00250000250000",
+                         p->prefix,p->reply_bytes,decoded,sizeof decoded)<0);
+    printf("dashboard gauge boost: %u accepted pressure pairs, %u clipped pairs rejected\n",accepted,rejected);
+}
+
 static void test_crafter_diesel_roles(void)
 {
     custom_pid_t pids[CUSTOM_PID_MAX];
@@ -1346,6 +1397,7 @@ int main(void)
     test_crafter_capture_profile();
     test_crafter_engine_sim();
     test_crafter_engine_load_profile();
+    test_crafter_dashboard_boost();
     test_crafter_diesel_roles();
     test_dtc_decode();
     test_fault_engine();

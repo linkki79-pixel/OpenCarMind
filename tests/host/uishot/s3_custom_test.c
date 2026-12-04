@@ -170,8 +170,9 @@ int main(int argc,char **argv)
         if(argc>1){
             /* Synthetic dashboard preview: order from the display profile. */
             profile(profiles[7],0);
-            float demo[]={43.2f,128.45f,18.75f,366,125,6.4f,1572,853.7f};
+            float demo[]={43.2f,128.45f,18.75f,366,125,6.4f,0.796f,853.7f};
             memcpy(fixture.obd.custom,demo,sizeof demo);
+            render();check_line(s_custom_view.name[6],"Boost rel est");check_line(s_custom_view.value[6],"0.796 bar");
             fixture.obd.fuel_src=FUEL_NONE;fixture.obd.fuel_lph_calc=-1;render();
             char path[256];snprintf(path,sizeof path,"%s/custom-s3-%s.ppm",argv[1],theme==1?"dark":"light");ppm(path);
             fixture.obd.fuel_src=FUEL_DIESEL_ECU;fixture.obd.fuel_lph_calc=6.4f;

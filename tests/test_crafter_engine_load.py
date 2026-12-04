@@ -56,6 +56,23 @@ class EngineLoadTest(unittest.TestCase):
                 self.assertLessEqual(c["minimum"],value,(g,slot,c))
                 self.assertGreaterEqual(c["maximum"],value,(g,slot,c))
 
+    def test_gauge_boost_quantization_bounds(self):
+        # Independent exact integer inverse of each pressure encoder.
+        # The CSV subtracts the two same-response bin centres. Verify the
+        # complete possible range of physical differences for every pair.
+        from fractions import Fraction
+        bounds=[dpf.raw_interval(dpf.AMBIENT_PRESSURE,c) for c in range(1,255)]
+        max_error=Fraction(0)
+        for a,(alo,ahi) in enumerate(bounds,1):
+            for b,(blo,bhi) in enumerate(bounds,1):
+                estimate=Fraction(b-a,98)
+                lo=Fraction(blo-ahi,1000)
+                hi=Fraction(bhi-alo,1000)
+                self.assertLessEqual(lo,estimate)
+                self.assertLessEqual(estimate,hi)
+                max_error=max(max_error,estimate-lo,hi-estimate)
+        self.assertLessEqual(max_error,Fraction(1,98))
+
     def test_signed_clipping_and_rail_units(self):
         r=dpf.decode_group(4,bytes.fromhex("016960 1B1F00 160A00 6445FF"))
         self.assertIsNone(r["cells"][1]["minimum"])

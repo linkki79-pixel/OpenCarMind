@@ -1,5 +1,6 @@
 # EXPERIMENTAL BA/5176 display-only profile, not vehicle-validated or automatically loaded.
 # Verify ECU software, adapter, session and independent values first. Preserve existing config.
+# Gauge boost uses group 24.4 minus 24.2 in the same response, not an assumed ambient pressure.
 # Eight display slots; use ONE profile at a time. No learning labels, capture, writes or regeneration commands.
 ModePID,Description,Min,Max,Units,Formula,Header,DieselCylinders,ReplyBytes,ReplyPattern,ReplyHeader,ReplyCapture,DieselRole
 2144,Soot approx,0,100,%,(C+0.5)*100/255,7E0,,26,1765**080A??1765??250000250000250000250000250000,7E8,,diesel
@@ -8,5 +9,5 @@ ModePID,Description,Min,Max,Units,Formula,Header,DieselCylinders,ReplyBytes,Repl
 214B,EGT preDPF est,-600,930,C,(F-100)*6,7E0,,26,053C??053C++1765??053C??250000250000250000250000,7E8,,
 2149,Regen km est,0,2550,km,F*10+5,7E0,,26,131B??5C0A**0878??1765??250000250000250000250000,7E8,,
 210F,ECU fuel est,0,50,L/h,(I+0.5)*100/510,7E0,,26,0169??347A??2314**347A??250000250000250000250000,7E8,,
-210B,Boost filtered,0,2602,hPa,(I+0.5)*10000/980,7E0,,26,0169??12FF??12FF**1765??250000250000250000250000,7E8,,
+2118,Boost rel est,-2.6,2.6,bar,(L-F)*10/980,7E0,,26,0169??12FF++12FF??12FF++1002??101F??250000250000,7E8,,
 2116,Rail peak est,0,1735,bar,(I+0.5)*1000/147,7E0,,26,0169??6445??6445**1765??250000250000250000250000,7E8,,
