@@ -670,7 +670,7 @@
       {
         "name": "fuel_src",
         "type": "string",
-        "desc": "Where fuel_lph_calc came from: pid (PID 0x5E), maf (MAF and the commanded equivalence ratio, PID 0x44, 0 = fuel cut), model (the on-board estimate), phys (physics estimate), learned (learned estimate), inj (opted-in diesel injection estimate), empty = none"
+        "desc": "Where fuel_lph_calc came from: pid (PID 0x5E), maf (MAF and the commanded equivalence ratio, PID 0x44, 0 = fuel cut), model (the on-board estimate), phys (physics estimate), learned (learned estimate), inj (opted-in diesel injection estimate), diesel_ecu (opted-in manufacturer ECU fuel-flow proxy), diesel_fit (session-local diesel estimate), empty = none"
       },
       {
         "name": "trip_km",
@@ -733,9 +733,11 @@
           "reply_bytes": "optional expected application reply length including service and identifier",
           "reply_pattern": "optional data-byte validation pattern",
           "reply_header": "optional adapter receive filter",
-          "reply_capture": "optional opt-in boolean for bounded C1 capture"
+          "reply_capture": "optional opt-in boolean for bounded C1 capture",
+          "diesel_role": "optional diesel identity, fuel_proxy or injection_request role"
         }
       ],
+      "diesel_learning": "optional session-local diesel model summary, source provenance and acceptance/rejection counts; not physical validation",
       "custom_capture_format": "optional C1",
       "custom_capture_limit_bytes": "optional per-session capture byte limit",
       "custom_capture_incomplete": "true if capture stopped on its limit or a write error; absence is not a completeness guarantee",

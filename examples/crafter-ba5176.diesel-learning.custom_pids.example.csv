@@ -1,0 +1,8 @@
+# RESEARCH OPT-IN TEMPLATE, BA/5176 only, NOT vehicle-validated or automatically loaded.
+# DO NOT copy to custom_pids.csv until ECU identity, adapter, both signal scales and independent fuel observations are verified.
+# fuel_proxy is an ECU-model output, not measured physical fuel; injection_request is a feature only, not a label.
+# The fitted diesel model stays in RAM for this drive; no gasoline model, no synthetic weights. Preserve existing config.
+ModePID,Description,Min,Max,Units,Formula,Header,DieselCylinders,ReplyBytes,ReplyPattern,ReplyHeader,ReplyCapture,DieselRole
+210F,ECU fuel est,0,50,L/h,(I+0.5)*100/510,7E0,,26,0169??347A??2314**347A??250000250000250000250000,7E8,1,fuel_proxy
+210F,ECU rpm est,0,5300,rpm,(C+0.5)*10000/480,7E0,,26,0169**347A??2314??347A??250000250000250000250000,7E8,,
+2101,Inj req est,0,69,mg/cyc,(F+0.5)*100/370,7E0,,26,0169??2746**6445??0509??31C8??12FF??12FF??21FF??,7E8,1,injection_request

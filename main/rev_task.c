@@ -291,7 +291,7 @@ void rev_model_changed(bool rev_active)
 }
 
 /* ---------------------------------------------------------------- obd task */
-bool rev_wants_abs_load(void) { return PHYS_ON && s_learning; }
+bool rev_wants_abs_load(void) { return PHYS_ON && s_learning && !ml_factory_suppressed(); }
 
 float rev_cal_factor(void) { return s_c; }
 
@@ -390,8 +390,7 @@ void rev_row_outputs(float *torque_nm, uint8_t *torque_src, bool *torque_idle, f
 
 void rev_row(const obd_values_t *row, int64_t now_ms, fuel_src_t src, float raw_lph, float dt_s, bool level_fresh, int fuel_type)
 {
-    (void)fuel_type;
-    if (!s_ready) return;
+    if (!s_ready || econ_is_diesel(fuel_type) || ml_factory_suppressed()) return;
     if (s_last_row_ms) { float gap = (float)(now_ms - s_last_row_ms); if (gap < 10000) s_row_ms = s_row_ms ? s_row_ms + (gap - s_row_ms) / 20 : gap; }
     s_last_row_ms = now_ms;
     bool rpm_ok = OBD_HAS(row, F_rpm);
@@ -436,7 +435,7 @@ void rev_row(const obd_values_t *row, int64_t now_ms, fuel_src_t src, float raw_
 bool rev_predict(const float phi[REV_NF], float *prior_std, float *learned_std)
 {
 #if CONFIG_CARMIND_REV_ENABLE
-    if (!s_learning) return false;
+    if (!s_learning || ml_factory_suppressed()) return false;
     *prior_std = rev_fuel_predict_prior(&s_fuel, phi);
     *learned_std = rev_fuel_predict(&s_fuel, phi);
     return isfinite(*prior_std) && isfinite(*learned_std);
@@ -448,7 +447,7 @@ bool rev_predict(const float phi[REV_NF], float *prior_std, float *learned_std)
 
 void rev_pair(const float phi[REV_NF], float y_std, float label_lph, float prior_lph, float learned_lph, bool phys_ok, float phys_lph)
 {
-    if (!s_q || !s_learning) return;
+    if (!s_q || !s_learning || ml_factory_suppressed()) return;
     static rev_msg_t m;                                              /* only the ml task sends */
     memcpy(m.phi, phi, sizeof m.phi);
     m.y = y_std; m.label = label_lph; m.prior = prior_lph; m.learned = learned_lph; m.phys_ok = phys_ok; m.phys = phys_lph;
@@ -460,7 +459,7 @@ void rev_get_status(rev_status_t *o)
 {
     memset(o, 0, sizeof *o);
     o->enabled = REV_ON;
-    o->learning = s_learning;
+    o->learning = s_learning && !ml_factory_suppressed();
     o->safe = s_safe;
     o->saved = s_saved_ok;
     o->sd = sdlog_ok();

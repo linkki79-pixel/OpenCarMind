@@ -139,6 +139,7 @@ static void write_example(const char *path)
           "# Optional tenth ReplyPattern: data bytes after prefix; hex pairs, ?? any, ** except FF, ++ except 00/FF.\n"
           "# Optional eleventh ReplyHeader: exact 11-bit CAN receive ID (requires ReplyBytes and ReplyPattern).\n"
           "# Optional twelfth ReplyCapture=1: bounded research capture of filtered 21/22 reads.\n"
+          "# Optional thirteenth DieselRole: diesel, fuel_proxy (L/h), injection_request (mg/cyc). Validate source first.\n"
           "# Tire pressure (TPMS) is manufacturer specific: look up your make's mode-22 DIDs and add them here.\n"
           "ModePID,Description,Min,Max,Units,Formula,Header\n"
           "0133,Baro,0,255,kPa,A,0\n"
@@ -238,11 +239,11 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
         trim(line);
         if (!line[0] || line[0] == '#') continue;
         if (strncasecmp(line, "ModePID", 7) == 0) continue;
-        char *f7[12] = {0};
+        char *f7[13] = {0};
         int k = 0;
         char *p = line;
         f7[k++] = p;
-        while (k < 12 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
+        while (k < 13 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
         if (k < 6) { ESP_LOGW(TAG, "skip malformed line: %s", line); continue; }
         if (strchr(f7[k-1], ',')) { sys_event(EV_WARN, "Custom PID refused: extra CSV columns"); continue; }
         for (int i = 0; i < k; i++) trim(f7[i]);
@@ -304,13 +305,27 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
             }
             snprintf(c->reply_header, sizeof c->reply_header, "%s", f7[10]);
         }
-        if (k == 12 && f7[11][0]) {
+        if (k >= 12 && f7[11][0]) {
             if (strcmp(f7[11],"1") || !c->reply_header[0] || c->diesel_cylinders ||
                 !((L==4 && !strncmp(c->cmd,"21",2)) || (L==6 && !strncmp(c->cmd,"22",2)))) {
                 sys_event(EV_WARN,"Custom PID %s refused: invalid reply capture definition",c->cmd);
                 continue;
             }
             c->reply_capture = true;
+        }
+        if (k == 13 && f7[12][0]) {
+            if (!strcmp(f7[12],"diesel")) c->diesel_role=CUSTOM_DIESEL_PROFILE;
+            else if (!strcmp(f7[12],"fuel_proxy") && !strcmp(c->unit,"L/h"))
+                c->diesel_role=CUSTOM_DIESEL_FUEL_PROXY;
+            else if (!strcmp(f7[12],"injection_request") && !strcmp(c->unit,"mg/cyc"))
+                c->diesel_role=CUSTOM_DIESEL_INJ_REQUEST;
+            if (!c->diesel_role || c->diesel_cylinders ||
+                (c->diesel_role!=CUSTOM_DIESEL_PROFILE &&
+                 (!c->reply_header[0] || !c->reply_bytes || !c->reply_pattern[0] ||
+                  !((L==4 && !strncmp(c->cmd,"21",2)) || (L==6 && !strncmp(c->cmd,"22",2)))))) {
+                sys_event(EV_WARN,"Custom PID %s refused: invalid diesel role",c->cmd);
+                continue;
+            }
         }
         char m[3] = {c->cmd[0], c->cmd[1], 0};
         int mode = (int)strtol(m, NULL, 16) + 0x40;
@@ -321,4 +336,33 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
     }
     fclose(f);
     return n;
+}
+
+bool custom_pid_diesel_profile(const custom_pid_t *pids,size_t count)
+{
+    if(!pids || count>CUSTOM_PID_MAX)return false;
+    for(size_t j=0;j<count;j++)if(pids[j].diesel_cylinders || pids[j].diesel_role)return true;
+    return false;
+}
+
+int custom_pid_diesel_role_index(const custom_pid_t *pids,size_t count,custom_diesel_role_t role)
+{
+    if(!pids || count>CUSTOM_PID_MAX ||
+       (role!=CUSTOM_DIESEL_FUEL_PROXY && role!=CUSTOM_DIESEL_INJ_REQUEST))return -1;
+    int index=-1;
+    for(size_t j=0;j<count;j++)if(pids[j].diesel_role==role){
+        if(index>=0)return -1; /* ambiguous source never enables a label */
+        index=(int)j;
+    }
+    return index;
+}
+
+const char *custom_pid_diesel_role_name(custom_diesel_role_t role)
+{
+    switch(role){
+        case CUSTOM_DIESEL_PROFILE:return "diesel";
+        case CUSTOM_DIESEL_FUEL_PROXY:return "fuel_proxy";
+        case CUSTOM_DIESEL_INJ_REQUEST:return "injection_request";
+        default:return "";
+    }
 }

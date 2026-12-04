@@ -38,8 +38,8 @@ const U = {
   mpg: (kpl, u) => kpl == null ? null : kpl * (u === "uk" ? UKGAL : USGAL) / MI,
   mpgLabel: (u) => u === "uk" ? "mpg (UK)" : "mpg (US)",
 };
-const SOURCE = { pid: "from the car", maf: "from airflow", model: "model estimate", phys: "airflow physics estimate", learned: "learned estimate", inj: "diesel injection estimate" };
-const ESTIMATE = new Set(["model", "phys", "learned", "inj"]);
+const SOURCE = { pid: "from the car", maf: "from airflow", model: "model estimate", phys: "airflow physics estimate", learned: "learned estimate", inj: "diesel injection estimate", diesel_ecu: "diesel ECU fuel estimate", diesel_fit: "diesel locally learned estimate" };
+const ESTIMATE = new Set(["model", "phys", "learned", "inj", "diesel_ecu", "diesel_fit"]);
 const MODEL_NAME = { ev: "CarMind E.V", rev: "CarMind R.E.V" };
 
 function renderOverview() {

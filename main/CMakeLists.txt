@@ -73,7 +73,7 @@ idf_component_register(
          "sched_mon.c" "reset_class.c"
          "sys_mode.c"
          "ml_infer.cpp"
-         "rev_learn.c"
+         "rev_learn.c" "rev_diesel.c"
          "rev_cal.c"
          "rev_state.c"
          "rev_task.c"

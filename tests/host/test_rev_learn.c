@@ -10,6 +10,7 @@
 #include <math.h>
 #include <unistd.h>
 #include "rev_learn.h"
+#include "rev_diesel.h"
 #include "rev_torque.h"
 #include "rev_tank.h"
 #include "rev_cal.h"
@@ -565,7 +566,7 @@ static void test_picker(void)
     /* econ_fuel_lph is the picker with the R.E.V sources off */
     CHECK(fabsf(econ_fuel_lph(false, 0, true, 4.44f, false, 0, 0, true, 3.0f, &src) - 1.4595f) < 0.001f && src == FUEL_MAF);
     CHECK(econ_fuel_lph(false, 0, false, 0, false, 0, 0, true, 1.3f, &src) == 1.3f && src == FUEL_MODEL);
-    CHECK(fabsf(econ_maf_lph(14.5f, true, 3.0f, 4) - 3600.0f / 832.0f / 3.0f) < 0.001f);
+    CHECK(econ_maf_lph(14.5f,true,1.5f,4)<0);
 }
 
 /* ---------------------------------------------------------------- torque from physics (expected values: a float C
@@ -719,6 +720,107 @@ static void test_tank_file(void)
     remove(tmp);
 }
 
+static void test_diesel_identity(void)
+{
+    rev_diesel_identity_t id;
+    rev_diesel_identity_init(&id,false,true);
+    CHECK(rev_diesel_identity_suppressed(&id) && !rev_diesel_identity_active(&id));
+    rev_diesel_identity_report(&id,0);
+    CHECK(rev_diesel_identity_suppressed(&id) && !rev_diesel_identity_active(&id));
+    rev_diesel_identity_report(&id,4);
+    CHECK(rev_diesel_identity_suppressed(&id) && rev_diesel_identity_active(&id));
+    rev_diesel_identity_report(&id,0);
+    CHECK(rev_diesel_identity_active(&id));
+    rev_diesel_identity_report(&id,1);
+    CHECK(rev_diesel_identity_suppressed(&id) && !rev_diesel_identity_active(&id));
+    rev_diesel_identity_init(&id,true,false);
+    CHECK(rev_diesel_identity_active(&id));
+    rev_diesel_identity_report(&id,1);
+    CHECK(!rev_diesel_identity_active(&id)&&rev_diesel_identity_suppressed(&id));
+    rev_diesel_identity_init(&id,false,false);
+    CHECK(!rev_diesel_identity_active(&id)&&!rev_diesel_identity_suppressed(&id));
+    rev_diesel_identity_init(&id,false,true);
+    rev_diesel_identity_report(&id,1);
+    CHECK(!rev_diesel_identity_active(&id)&&!rev_diesel_identity_suppressed(&id));
+    rev_diesel_identity_report(&id,19);
+    CHECK(!rev_diesel_identity_active(&id)&&rev_diesel_identity_suppressed(&id));
+}
+
+static void test_diesel_learner(void)
+{
+    static rev_diesel_t m;
+    rev_diesel_input_t in={REV_DIESEL_FEATURE_STANDARD,2000,44,22};
+    float out=-123;
+    rev_diesel_init(&m);
+    CHECK(sizeof m<8192 && !rev_diesel_predict(&m,&in,0,&out) && out==-123);
+    CHECK(!rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_NONE,4,0));
+    CHECK(!rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_PID,NAN,0));
+    CHECK(!rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_PID,-1,0));
+    CHECK(!rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_PID,121,0));
+    uint32_t t=0;
+    for(unsigned j=0;j<REV_DIESEL_TRAIN+REV_DIESEL_CHECK;j++){
+        float y=(j&1)?4.2f:3.8f;
+        CHECK(rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_PID,y,t));
+        CHECK(!rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_PID,y,t));
+        if(j+1<REV_DIESEL_TRAIN+REV_DIESEL_CHECK)
+            CHECK(!rev_diesel_predict(&m,&in,t,&out));
+        t+=REV_DIESEL_LABEL_INTERVAL_MS;
+    }
+    CHECK(m.labels==24&&m.accepted==1&&rev_diesel_ready_cells(&m)==1);
+    CHECK(rev_diesel_predict(&m,&in,t,&out)&&fabsf(out-4)<0.0001f);
+    rev_diesel_input_t outside=in;outside.rpm=2001;
+    CHECK(!rev_diesel_predict(&m,&outside,t,&out)); /* same cell, outside observed support */
+    outside.rpm=2200;CHECK(!rev_diesel_predict(&m,&outside,t,&out));
+    outside.rpm=3000;CHECK(!rev_diesel_predict(&m,&outside,t,&out));
+    outside=in;outside.auxiliary=26;CHECK(!rev_diesel_predict(&m,&outside,t,&out));
+    outside.kind=REV_DIESEL_FEATURE_INJECTION_REQUEST;outside.auxiliary=0;
+    CHECK(!rev_diesel_predict(&m,&outside,t,&out));
+    CHECK(!rev_diesel_predict(&m,&in,t+REV_DIESEL_SUPPORT_MS,&out));
+    CHECK(!rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_ECU_PROXY,4,t-4000)); /* no reversed source switch */
+    CHECK(m.source==REV_DIESEL_LABEL_PID);
+    CHECK(!rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_PID,0,t-1000)); /* correlated cut, no learning */
+    CHECK(!rev_diesel_predict(&m,&in,t,&out) && m.invalidated==1);
+    CHECK(rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_ECU_PROXY,4,t));
+    CHECK(m.source_changes==1 && m.source==REV_DIESEL_LABEL_ECU_PROXY);
+    CHECK(!rev_diesel_predict(&m,&in,t,&out));
+
+    /* Holdout must reject a synthetic changed load relationship, not learn from the holdout. */
+    rev_diesel_init(&m);
+    in=(rev_diesel_input_t){REV_DIESEL_FEATURE_INJECTION_REQUEST,1800,12,0};
+    t=0;
+    for(unsigned j=0;j<REV_DIESEL_TRAIN+REV_DIESEL_CHECK;j++,t+=2000)
+        CHECK(rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_ECU_PROXY,j<REV_DIESEL_TRAIN?3:8,t));
+    CHECK(m.rejected==1 && !rev_diesel_predict(&m,&in,t,&out));
+    /* Explicit source switch never mixes a proxy with the standard PID. */
+    CHECK(rev_diesel_observe(&m,&in,REV_DIESEL_LABEL_PID,8,t));
+    CHECK(m.source_changes==1 && !rev_diesel_predict(&m,&in,t,&out));
+    /* Warm-up/extrapolation safeguards: pure model rejects bad ranges. */
+    outside=in;outside.rpm=0;CHECK(!rev_diesel_observe(&m,&outside,REV_DIESEL_LABEL_PID,8,t+2000));
+    outside=in;outside.demand=NAN;CHECK(!rev_diesel_observe(&m,&outside,REV_DIESEL_LABEL_PID,8,t+2000));
+    outside=in;outside.auxiliary=1;CHECK(!rev_diesel_observe(&m,&outside,REV_DIESEL_LABEL_PID,8,t+2000));
+
+    /* Independent synthetic chronological train/check for two operating cells. */
+    rev_diesel_init(&m);
+    rev_diesel_input_t a={REV_DIESEL_FEATURE_STANDARD,1500,20,10},
+                       b={REV_DIESEL_FEATURE_STANDARD,2500,70,55};
+    t=UINT32_MAX-40000u;
+    for(unsigned j=0;j<24;j++){
+        CHECK(rev_diesel_observe(&m,&a,REV_DIESEL_LABEL_PID,3+(j%2?0.1f:-0.1f),t));t+=2000;
+        CHECK(rev_diesel_observe(&m,&b,REV_DIESEL_LABEL_PID,11+(j%2?0.2f:-0.2f),t));t+=2000;
+    }
+    CHECK(rev_diesel_ready_cells(&m)==2);
+    float ae=0,baseline=0;
+    for(unsigned j=0;j<10;j++){
+        CHECK(rev_diesel_predict(&m,&a,t,&out));ae+=fabsf(out-3.1f);baseline+=fabsf(7-3.1f);
+        CHECK(rev_diesel_predict(&m,&b,t,&out));ae+=fabsf(out-10.8f);baseline+=fabsf(7-10.8f);
+    }
+    printf("synthetic diesel held-forward MAE %.3f L/h; pooled-mean baseline %.3f L/h (not vehicle validation)\n",
+           (double)(ae/20),(double)(baseline/20));
+    CHECK(ae/20<0.16f && ae<baseline);
+    rev_diesel_init(&m);
+    CHECK(!rev_diesel_predict(&m,&a,t,&out) && !m.labels); /* new connection */
+}
+
 int main(void)
 {
     verbose = getenv("REV_VERBOSE") != NULL;
@@ -733,6 +835,8 @@ int main(void)
     test_physics();
     test_calibration();
     test_picker();
+    test_diesel_identity();
+    test_diesel_learner();
     test_phys_maf_fault();
     test_torque();
     test_tank_file();

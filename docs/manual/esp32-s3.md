@@ -264,7 +264,7 @@ A four-stroke diesel can report its total injected fuel mass per cylinder per cy
 
 The normal columns remain `ModePID,Description,Min,Max,Units,Formula,Header`. Leave the eighth column blank for ordinary custom PIDs. Use only one injection definition. On CAN the engine address must be verified and match the configured header, if present. A non-CAN connection must use its existing engine session without a custom header.
 
-The fuel estimate in L/h is the quantity in mg/cyc times rpm times cylinder count times 0.03, divided by the assumed diesel density of 832 g/L. Both readings must be from the same polling cycle and no more than 2 s old. The board prefers the car's own fuel-rate PID, then this injection estimate, then the normal sources. Injection is tagged `inj` in the logs and shown as an estimate. It is not a fuel-head training label.
+The fuel estimate in L/h is the quantity in mg/cyc times rpm times cylinder count times 0.03, divided by the assumed diesel density of 832 g/L. Both readings must be from the same polling cycle and no more than 2 s old. On a known diesel the board prefers the car's fresh fuel-rate PID, then an explicitly validated ECU fuel-rate proxy, then this injection estimate, then the distinct local diesel fit. Injection is tagged `inj` in the logs and shown as an estimate. It is not a fuel-head training label.
 
 No vehicle-specific quantity PID is supplied here. Verify the total quantity and the resulting consumption against independent measurements, especially during DPF regeneration, before relying on the estimate.
 
@@ -280,6 +280,8 @@ Rows sharing request, response length, and explicit receive filter are read toge
 
 Optional twelfth column ReplyCapture=1 enables research logging of filtered read-only service 21/22 replies (not injection inputs). The ordinary custom PID settings are unchanged. Captures start after the first ordinary drive row and are appended to the existing raw session file. There is a separate 2 MiB limit per session for these capture rows; a limit or write failure stops the custom capture and marks the session incomplete. The logger uses existing session flush and upload rules. Capture text is normalized by the ELM transaction layer, not a physical CAN trace. See the [Crafter research documentation](../CRAFTER_DPF.md) for the format and offline review.
 
+Optional thirteenth column DieselRole declares the car diesel (diesel) or a separately validated manufacturer fuel_proxy (L/h) / injection_request (mg/cyc). The last two roles require a fixed-length, pattern-checked, receive-filtered read-only 21/22 reply and one unique definition per role. injection_request is a feature only, never total delivered injection or a training label. Ordinary Crafter example profiles declare diesel identity only; the separate research template must not be copied before independent validation. See [the diesel learner description](../MODEL.md#experimental-diesel-local-learner).
+
 ### Fill-ups
 
 Enter each fill-up on the desktop app's Fuel page. The app sends them to the board, and the board corrects its fuel figures from what you pumped.
@@ -288,7 +290,7 @@ Enter each fill-up on the desktop app's Fuel page. The app sends them to the boa
 
 The board learns your tank size from the fuel used against the drop in the fuel level. This works with either model.
 
-When neither a fuel-rate reading nor a usable fuel calculation from injection quantity or airflow is available, the board uses an available estimate and shows it in amber. For a known diesel, airflow without a usable commanded ratio is not enough to calculate fuel use and is not used as a training label. The shipped models have not been validated on diesel cars.
+When neither a fuel-rate reading nor a usable fuel calculation from injection quantity or airflow is available, the board uses an available estimate and shows it in amber. For a known diesel, commanded lambda and airflow are not used to calculate fuel use. The shipped gasoline neural models and their learned fuel heads are suppressed. Without a supported diesel fuel source or a validated local fit the value remains missing.
 
 <a id="faults"></a>
 

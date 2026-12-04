@@ -166,7 +166,7 @@ carmind_tests: $(SRCS) ../../main/custom_pids.h ../../main/fault_engine.h ../../
 	$(CC) $(CFLAGS) -o $@ $(SRCS) -lm
 
 # CarMind R.E.V learners (fuel head, airflow constant, calibration, state file) and the fuel source picker
-REV_SRCS = test_rev_learn.c ../../main/rev_learn.c ../../main/rev_torque.c ../../main/rev_tank.c ../../main/rev_cal.c ../../main/rev_state.c ../../main/econ.c
+REV_SRCS = test_rev_learn.c ../../main/rev_diesel.c ../../main/rev_learn.c ../../main/rev_torque.c ../../main/rev_tank.c ../../main/rev_cal.c ../../main/rev_state.c ../../main/econ.c
 rev: rev_tests tank_tests
 	./rev_tests
 	./tank_tests

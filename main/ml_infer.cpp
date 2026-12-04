@@ -122,7 +122,7 @@ static uint32_t s_infer_seq;
 
 /* ---- hand-off to the inference task ---- */
 typedef struct {
-    uint32_t window_seq;
+    uint32_t window_seq, history_epoch;
     int64_t  start_ms, end_ms, queued_us;
     float    in[ML_WINDOW * ML_IN_CHANNELS];
     uint8_t  model;                                  /* built with this model's normalisation; dropped if the model changed */
@@ -138,6 +138,9 @@ EXT_RAM_BSS_ATTR static float   s_wx[ML_WINDOW][ML_CHANNELS];
 EXT_RAM_BSS_ATTR static uint8_t s_wm[ML_WINDOW][ML_CHANNELS];
 /* ml_set_paused(): no feeding, no windows, no inference, model stays resident */
 static volatile bool s_paused;
+static volatile bool s_factory_suppressed;
+static volatile uint32_t s_history_epoch;
+static uint32_t s_stats_epoch;
 EXT_RAM_BSS_ATTR static ml_msg_t s_run;           /* received by the inference task */
 static ml_rev_in_t s_rev_in;                         /* set by the OBD task just before ml_feed() */
 #if CONFIG_CARMIND_REV_ENABLE
@@ -160,7 +163,19 @@ extern "C" void ml_reset_history(void)
     memset(s_ring_n, 0, sizeof s_ring_n);
     s_t0_ms = -1;
     s_last_run_ms = 0;
+    s_history_epoch++;
+    memset(&s_rev_in,0,sizeof s_rev_in);
 }
+
+extern "C" void ml_set_factory_suppressed(bool suppressed)
+{
+    if(s_factory_suppressed==suppressed)return;
+    s_factory_suppressed=suppressed;
+    ml_reset_history();
+    if(suppressed && s_job>=0)sched_set_expected(s_job,false);
+}
+
+extern "C" bool ml_factory_suppressed(void) { return s_factory_suppressed; }
 
 extern "C" void ml_drive_ended(void)
 {
@@ -170,7 +185,7 @@ extern "C" void ml_drive_ended(void)
 
 extern "C" void ml_feed(const obd_values_t *v, int64_t now_ms)
 {
-    if (!s_model || s_paused) return;
+    if (!s_model || s_paused || s_factory_suppressed) return;
     if (s_t0_ms < 0) s_t0_ms = now_ms;
     const unsigned char *trained = MODELS[s_active].trained;
     for (int c = 0; c < ML_CHANNELS; c++) {
@@ -192,7 +207,7 @@ extern "C" void ml_feed(const obd_values_t *v, int64_t now_ms)
 
 static void build_and_send(uint32_t window_seq, int64_t start_ms, int64_t end_ms)
 {
-    if (!s_model || s_paused) return;
+    if (!s_model || s_paused || s_factory_suppressed) return;
     int model = s_active;
     const ml_model_desc_t *md = &MODELS[model];
     float   (&x)[ML_WINDOW][ML_CHANNELS] = s_wx;
@@ -231,6 +246,7 @@ static void build_and_send(uint32_t window_seq, int64_t start_ms, int64_t end_ms
     }
     s_build.window_seq = window_seq; s_build.start_ms = start_ms; s_build.end_ms = end_ms;
     s_build.model = (uint8_t)model;
+    s_build.history_epoch=s_history_epoch;
     s_build.maf_seen = false;
     for (int t = 0; t < ML_WINDOW; t++) s_build.maf_seen |= m[t][MAF_CH] != 0;
     s_build.rev = s_rev_in;
@@ -369,7 +385,8 @@ static void ml_task(void *arg)
 #endif
         sched_set_expected(s_job, true);
         if (xSemaphoreTake(s_model_lock, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
-        if (!s_model || s_run.model != s_active) { xSemaphoreGive(s_model_lock); continue; }   /* unloaded or switched meanwhile */
+        if (!s_model || s_run.model != s_active || s_factory_suppressed ||
+            s_run.history_epoch!=s_history_epoch) { xSemaphoreGive(s_model_lock); sched_set_expected(s_job,false); continue; }   /* unloaded or switched meanwhile */
         const ml_model_desc_t *md = &MODELS[s_active];
         sched_begin(s_job);
         dl::TensorBase *in = s_model->get_input();
@@ -412,6 +429,7 @@ static void ml_task(void *arg)
         }
 #endif
         xSemaphoreGive(s_model_lock);
+        if(s_factory_suppressed || s_run.history_epoch!=s_history_epoch) { sched_end(s_job); continue; }
 
         float prior_lph = -1, learned_lph = -1, phys_k = 0, cal = rev_cal_factor();
         bool learned_ok = false;
@@ -448,6 +466,7 @@ static void ml_task(void *arg)
         ESP_LOGI(TAG, "%.*s", (int)strlen(line) - 1, line);
 #endif
         xSemaphoreTake(s_stats_lock, portMAX_DELAY);
+        s_stats_epoch=s_run.history_epoch;
         s_stats.windows++; s_stats.last_us = us; if (us > s_stats.max_us) s_stats.max_us = us;
         s_stats.last_class = best; s_stats.last_prob = p[best];
         for (int k = 0; k < 3 && k < ML_N_ESTIMATES; k++) s_stats.last_est[k] = e[k];
@@ -505,7 +524,13 @@ static void synth_task(void *arg)
 extern "C" void ml_get_stats(ml_stats_t *out)
 {
     if (!s_stats_lock) { memset(out, 0, sizeof *out); out->last_class = -1; return; }
-    xSemaphoreTake(s_stats_lock, portMAX_DELAY); *out = s_stats; xSemaphoreGive(s_stats_lock);
+    xSemaphoreTake(s_stats_lock, portMAX_DELAY); *out = s_stats;
+    if(s_factory_suppressed || s_stats_epoch!=s_history_epoch){
+        out->windows=0;out->last_at_ms=0;out->last_class=-1;out->last_prob=0;
+        out->learned_ok=false;out->learned_lph=-1;out->prior_lph=-1;
+        for(int j=0;j<3;j++)out->last_est[j]=-1;
+    }
+    xSemaphoreGive(s_stats_lock);
 }
 
 extern "C" int ml_get_last_probs(float *out, int max)
@@ -513,7 +538,7 @@ extern "C" int ml_get_last_probs(float *out, int max)
     if (!s_stats_lock) return 0;
     int n = max < ML_N_CLASSES ? max : ML_N_CLASSES;
     xSemaphoreTake(s_stats_lock, portMAX_DELAY);
-    if (s_stats.windows == 0) n = 0;
+    if (s_stats.windows == 0 || s_factory_suppressed || s_stats_epoch!=s_history_epoch) n = 0;
     else memcpy(out, s_last_p, n * sizeof *out);
     xSemaphoreGive(s_stats_lock);
     return n;

@@ -1277,7 +1277,7 @@ void sdlog_meta_set_json(const char *key, const char *json)
 }
 
 void sdlog_meta_set_custom(size_t idx, const char *cmd, const char *name, const char *unit, const char *formula, const char *header, uint8_t diesel_cylinders, uint8_t reply_bytes,
-                           const char *reply_pattern, const char *reply_header, bool reply_capture)
+                           const char *reply_pattern, const char *reply_header, bool reply_capture, const char *diesel_role)
 {
     if (!s_meta) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -1294,6 +1294,7 @@ void sdlog_meta_set_custom(size_t idx, const char *cmd, const char *name, const 
     if (reply_bytes) cJSON_AddNumberToObject(e, "reply_bytes", reply_bytes);
     if (reply_pattern[0]) cJSON_AddStringToObject(e, "reply_pattern", reply_pattern);
     if (reply_header[0]) cJSON_AddStringToObject(e, "reply_header", reply_header);
+    if (diesel_role[0]) cJSON_AddStringToObject(e,"diesel_role",diesel_role);
     if (reply_capture) {
         cJSON_AddBoolToObject(e,"reply_capture",true);
         if (!cJSON_HasObjectItem(s_meta,"custom_capture_format")) {

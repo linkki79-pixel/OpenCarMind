@@ -525,6 +525,41 @@ static void test_crafter_engine_load_profile(void)
     CHECK(custom_pid_injection_index(pids,n)==-1);
 }
 
+static void test_crafter_diesel_roles(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n=custom_pids_load("../../examples/crafter-ba5176.diesel-learning.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==3);
+    if(n!=3)return;
+    CHECK(custom_pid_diesel_profile(pids,n));
+    CHECK(custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_FUEL_PROXY)==0);
+    CHECK(custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_INJ_REQUEST)==2);
+    CHECK(custom_pid_injection_index(pids,n)==-1 && pids[0].reply_capture && pids[2].reply_capture);
+    CHECK(custom_pid_query_mask(pids,n,0)==3);
+    CHECK(custom_pid_query_mask(pids,n,2)==4);
+    CHECK(!strcmp(custom_pid_diesel_role_name(pids[0].diesel_role),"fuel_proxy"));
+    pids[1].diesel_role=CUSTOM_DIESEL_FUEL_PROXY;
+    CHECK(custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_FUEL_PROXY)==-1);
+    n=custom_pids_load("../../examples/crafter-ba5176.engine.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==3 && custom_pid_diesel_profile(pids,n));
+    CHECK(custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_FUEL_PROXY)==-1);
+    CHECK(custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_INJ_REQUEST)==-1);
+    const char *path="/tmp/carmind_test_diesel_roles.csv";
+    FILE *f=fopen(path,"w");
+    fputs("210F,Proxy,0,50,L/h,C,7E0,,5,2314**,7E8,,fuel_proxy\n"
+          "2101,Request,0,69,mg/cyc,C,7E0,,5,2746**,7E8,,injection_request\n"
+          "210F,WrongUnit,0,50,g,C,7E0,,5,2314**,7E8,,fuel_proxy\n"
+          "210F,NoFilter,0,50,L/h,C,7E0,,5,2314**,,,fuel_proxy\n"
+          "2101,NotTotal,0,69,mg/cyc,C,7E0,5,5,2746**,7E8,,injection_request\n"
+          "210F,Unknown,0,50,L/h,C,7E0,,5,2314**,7E8,,auto\n"
+          "210F,Extra,0,50,L/h,C,7E0,,5,2314**,7E8,,fuel_proxy,x\n",f);
+    fclose(f);
+    n=custom_pids_load(path,pids,CUSTOM_PID_MAX);
+    CHECK(n==2 && custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_FUEL_PROXY)==0 &&
+          custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_INJ_REQUEST)==1);
+    unlink(path);
+}
+
 static void test_dtc_decode(void)
 {
     const uint8_t raw[] = {0x03, 0x00, 0x01, 0x71, 0x42, 0x02, 0xC1, 0x23, 0x00, 0x00};
@@ -912,8 +947,9 @@ static void test_econ(void)
     CHECK(econ_fuel_lph(false, 0, true, 4.44f, true, 0.0f, 1, false, 0, &src) == 0 && src == FUEL_MAF);   /* fuel cut */
     CHECK(near(econ_fuel_lph(false, 0, true, 4.44f, true, 0.912f, 1, false, 0, &src), 1.4595 / 0.912, 0.002));   /* enriched */
     CHECK(near(econ_fuel_lph(false, 0, true, 4.44f, true, 7.0f, 1, false, 0, &src), 1.4595, 0.001));   /* nonsense ratio: 1.0 */
-    /* diesels run lean: a commanded 3.0 is real, so 14.5 g/s of air at lambda 3 is 1/3 g/s of fuel: 1/3*3600/832 L/h */
-    CHECK(near(econ_fuel_lph(false, 0, true, 14.5f, true, 3.0f, 4, false, 0, &src), 3600.0 / 832.0 / 3.0, 0.001) && src == FUEL_MAF);
+    /* PID 44 is commanded, not measured lambda. Even a plausible ratio cannot label diesel fuel. */
+    CHECK(econ_fuel_lph(false,0,true,14.5f,true,1.5f,4,false,0,&src)<0 && src==FUEL_NONE);
+    CHECK(econ_fuel_lph(false,0,true,14.5f,true,3.0f,4,false,0,&src)<0 && src==FUEL_NONE);
     CHECK(econ_fuel_lph(false, 0, true, 14.5f, true, 9.0f, 4, false, 0, &src) < 0 && src == FUEL_NONE);   /* invalid diesel ratio */
     CHECK(near(econ_fuel_lph(false, 0, true, 14.7f, true, 3.0f, 1, false, 0, &src), 3600.0 / 745.0, 0.001));   /* petrol at 3: 1.0 */
     /* a stale fuel cut is passed as lambda unknown by the caller: stoichiometric, not zero */
@@ -926,12 +962,15 @@ static void test_econ(void)
         CHECK(econ_fuel_lph(false, 0, true, 10.0f, false, 0, fuel, false, 0, &src) < 0 && src == FUEL_NONE);
         CHECK(econ_fuel_lph(false, 0, true, 10.0f, true, 0.2f, fuel, false, 0, &src) < 0 && src == FUEL_NONE);
         CHECK(econ_fuel_lph(false, 0, true, 10.0f, true, -1.0f, fuel, false, 0, &src) < 0 && src == FUEL_NONE);
-        CHECK(econ_fuel_lph(false, 0, true, 10.0f, true, 0.0f, fuel, false, 0, &src) == 0 && src == FUEL_MAF);
+        CHECK(econ_fuel_lph(false, 0, true, 10.0f, true, 0.0f, fuel, false, 0, &src) < 0 && src == FUEL_NONE);
         CHECK(econ_fuel_lph(true, 2.5f, true, 10.0f, false, 0, fuel, true, 3.0f, &src) == 2.5f && src == FUEL_PID);
-        CHECK(econ_fuel_lph(false, 0, true, 10.0f, false, 0, fuel, true, 3.0f, &src) == 3.0f && src == FUEL_MODEL);
+        CHECK(econ_fuel_lph(false, 0, true, 10.0f, false, 0, fuel, true, 3.0f, &src) < 0 && src == FUEL_NONE);
         econ_in_t diesel_in = {.fuel_type = fuel, .phys_ok = true, .phys_maf_gps = 10.0f, .learned_ok = true,
                                .learned_lph = 2.0f, .prefer = FUEL_PHYS};
-        CHECK(econ_fuel_pick(&diesel_in, &src) == 2.0f && src == FUEL_LEARNED);
+        CHECK(econ_fuel_pick(&diesel_in,&src)<0 && src==FUEL_NONE);
+        diesel_in.diesel_learned_ok=true;diesel_in.diesel_learned_lph=4;
+        CHECK(econ_fuel_pick(&diesel_in,&src)==4 && src==FUEL_DIESEL_LEARNED);
+        diesel_in.diesel_learned_ok=false;
         diesel_in.learned_ok = false;
         CHECK(econ_fuel_pick(&diesel_in, &src) < 0 && src == FUEL_NONE);
     }
@@ -965,13 +1004,25 @@ static void test_econ(void)
     inj.rate_ok = true; inj.rate_lph = 2.5f;
     CHECK(econ_fuel_pick(&inj, &src) == 2.5f && src == FUEL_PID);
     inj.rate_ok = false; inj.injection_ok = false;
-    CHECK(econ_fuel_pick(&inj, &src) > 0 && src == FUEL_MAF);
+    CHECK(econ_fuel_pick(&inj,&src)<0 && src==FUEL_NONE);
     inj.injection_ok = true; inj.injection_lph = NAN; inj.lambda_ok = false;
-    CHECK(econ_fuel_pick(&inj, &src) == 2.0f && src == FUEL_MODEL);
+    CHECK(econ_fuel_pick(&inj,&src)<0 && src==FUEL_NONE);
+    inj.diesel_ecu_ok=true;inj.diesel_ecu_lph=3.5f;
+    inj.diesel_learned_ok=true;inj.diesel_learned_lph=4.0f;
+    CHECK(econ_fuel_pick(&inj,&src)==3.5f && src==FUEL_DIESEL_ECU);
+    inj.diesel_ecu_lph=NAN;
+    CHECK(econ_fuel_pick(&inj,&src)==4.0f && src==FUEL_DIESEL_LEARNED);
+    inj.diesel_learned_lph=0;
+    CHECK(econ_fuel_pick(&inj,&src)<0 && src==FUEL_NONE);
+    inj.diesel_ecu_ok=false;inj.diesel_learned_ok=false;
     inj.injection_lph = 3.6f; inj.fuel_type = 1;
     CHECK(econ_fuel_pick(&inj, &src) > 0 && src == FUEL_MAF);
     CHECK(econ_src_is_estimate(FUEL_INJECTION) && !strcmp(fuel_src_name(FUEL_INJECTION), "inj"));
     CHECK(FUEL_NONE == 0 && FUEL_PID == 1 && FUEL_MAF == 2 && FUEL_MODEL == 3 && FUEL_PHYS == 4 && FUEL_LEARNED == 5);
+    CHECK(FUEL_INJECTION==6 && FUEL_DIESEL_ECU==7 && FUEL_DIESEL_LEARNED==8);
+    CHECK(econ_src_is_estimate(FUEL_DIESEL_ECU) && econ_src_is_estimate(FUEL_DIESEL_LEARNED));
+    CHECK(!strcmp(fuel_src_name(FUEL_DIESEL_ECU),"diesel_ecu") &&
+          !strcmp(fuel_src_name(FUEL_DIESEL_LEARNED),"diesel_fit"));
     /* trip: 30 km/h for an hour at 2.5 L/h is 30 km on 2.5 L = 12 km/L = 28.2 mpg US = 33.9 mpg UK */
     econ_trip_t t; econ_reset(&t);
     CHECK(econ_trip_kpl(&t) < 0);
@@ -1168,6 +1219,7 @@ int main(void)
     test_crafter_capture_profile();
     test_crafter_engine_sim();
     test_crafter_engine_load_profile();
+    test_crafter_diesel_roles();
     test_dtc_decode();
     test_fault_engine();
     test_ecu_select();

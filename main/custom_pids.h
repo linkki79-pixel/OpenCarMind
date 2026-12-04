@@ -5,6 +5,8 @@
 #include <stdbool.h>
 
 #define CUSTOM_PID_MAX 8
+typedef enum { CUSTOM_DIESEL_NONE=0, CUSTOM_DIESEL_PROFILE, CUSTOM_DIESEL_FUEL_PROXY,
+               CUSTOM_DIESEL_INJ_REQUEST } custom_diesel_role_t;
 
 typedef struct {
     char cmd[12];       /* e.g. "0105", "222813" (mode + PID/DID hex) */
@@ -18,6 +20,7 @@ typedef struct {
     char reply_pattern[129];  /* optional two characters per data byte, excluding prefix */
     char reply_header[4];     /* optional explicit 11-bit receive filter */
     bool reply_capture;      /* explicit research opt-in: store adapter replies in .raw */
+    custom_diesel_role_t diesel_role; /* opt-in after independent source validation */
 } custom_pid_t;
 
 /* Parse CONFIG path; returns number loaded (0 if the file is missing). Writes an example file if none exists. */
@@ -34,3 +37,7 @@ bool   custom_pid_pattern_matches(const char *pattern, const uint8_t *data, size
 /* Coalesce only explicit pattern-checked, receive-filtered non-injection rows. */
 uint8_t custom_pid_query_mask(const custom_pid_t *pids, size_t count, size_t index);
 bool custom_pid_decode(const custom_pid_t *pid, const uint8_t *data, size_t bytes, float *result);
+
+bool custom_pid_diesel_profile(const custom_pid_t *pids, size_t count);
+int custom_pid_diesel_role_index(const custom_pid_t *pids, size_t count, custom_diesel_role_t role);
+const char *custom_pid_diesel_role_name(custom_diesel_role_t role);
