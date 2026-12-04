@@ -26,3 +26,22 @@ cc -std=c11 -O2 -Wall -Wextra -Imain tools/crafter_can_replay.c main/crafter_can
 ```
 
 Input is the classic CAN log format from candump -L. There is one output row per recognized frame, with raw payload, time, interval since the same frame type, decoded values and explicitly named candidates. Empty fields mean unavailable, not zero. No values are carried forward. The program opens no CAN socket, ignores other channels, extended IDs, CAN FD and RTR, and returns a nonzero exit status for malformed records or backwards timestamps. Do not interpret text-warning or heater-request bits as active regeneration. The CSV can be aligned with independently recorded ECU measurements. The replay tests use synthetic frames only.
+
+
+## Compare the capture to independent measurements
+
+Export the reference measurement to a separate CSV with columns `time_s,rpm,fuel_lph`. Time must be in seconds, ordered, with one row per reference timestamp. Leave an unavailable value empty. Convert any measured units explicitly before comparison. Do not copy the candidate CAN values into the reference file. For example, use the ECU's independently documented fuel-rate measurement and RPM, if available.
+
+```sh
+python3 tools/crafter_can_validate.py decoded.csv reference.csv \
+  --reference-source "Independent ECU fuel-rate and RPM readings" \
+  --offset-s 0 --max-age-s 0.5 --max-gap-s 2 --pairs pairs.csv > comparison.json
+```
+
+The example timing limits are not vehicle specifications. Set them from the observed sample cadence and clock uncertainty. The offset maps the reference timestamp to the CAN clock; use zero only for aligned clocks. The optional clock scale is applied to elapsed reference time from its first row. Fix alignment independently, for example using RPM changes, before evaluating fuel errors. Do not tune the offset or fuel scale to make the same fuel observations agree.
+
+The report shows frame cadence, usable-frame fraction, coverage, signed bias, MAE, RMSE, scale diagnostics and matched-volume difference. A comparison uses only a preceding frame within the age limit, not a future frame or a value carried across an invalid frame. Volume integrates the held CAN values and linearly interpolated reference values only on fully covered reference intervals. The coverage denominator excludes missing reference endpoints and long reference gaps. This is not a full-trip volume or a vehicle approval.
+
+A zero exit code means both signals had at least one match, not that the scale is correct. Exit 1 means missing matches; exit 2 means invalid input. Repeat the comparison on independent drives and operating conditions, including idle, steady load, fuel cut and naturally occurring regeneration if independently identified. No regeneration is triggered by these tools. Record the ECU software identity, bus, clock alignment and measurement source with the result.
+
+The tests use synthetic logs. Without real, independent measurements the physical fuel scale remains a candidate.
