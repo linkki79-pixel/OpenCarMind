@@ -15,6 +15,8 @@ typedef struct {
     char header[8];     /* "" or "0" = functional; else e.g. "7E0" (11-bit CAN only) */
     uint8_t diesel_cylinders; /* opt-in: total mg per cylinder per four-stroke cycle */
     uint8_t reply_bytes;      /* opt-in: exact application reply length, including prefix */
+    char reply_pattern[129];  /* optional two characters per data byte, excluding prefix */
+    char reply_header[4];     /* optional explicit 11-bit receive filter */
 } custom_pid_t;
 
 /* Parse CONFIG path; returns number loaded (0 if the file is missing). Writes an example file if none exists. */
@@ -25,3 +27,9 @@ bool   custom_pid_eval(const char *formula, const uint8_t *bytes, int n, float *
 bool   custom_pid_eval_strict(const char *formula, const uint8_t *bytes, int n, float *result);
 /* A missing or ambiguous injection definition is not a fuel source. */
 int    custom_pid_injection_index(const custom_pid_t *pids, size_t n);
+/* Fixed data-byte signatures: hex pair, ?? any, ** not FF, ++ neither 00 nor FF. */
+bool   custom_pid_pattern_valid(const char *pattern, size_t bytes);
+bool   custom_pid_pattern_matches(const char *pattern, const uint8_t *data, size_t bytes);
+/* Coalesce only explicit pattern-checked, receive-filtered non-injection rows. */
+uint8_t custom_pid_query_mask(const custom_pid_t *pids, size_t count, size_t index);
+bool custom_pid_decode(const custom_pid_t *pid, const uint8_t *data, size_t bytes, float *result);

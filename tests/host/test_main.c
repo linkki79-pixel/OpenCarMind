@@ -156,6 +156,127 @@ static void test_elm_reply(void)
     CHECK(elm_reply_data("614417\n614417", "6144", 0, bytes, sizeof bytes) < 0);
 }
 
+static const char *filter_cmds[4], *filter_replies[4];
+static int filter_calls, filter_plan_n, filter_stop_at;
+static int filter_tx(const char *cmd, char *reply, size_t cap, uint32_t timeout)
+{
+    (void)timeout;
+    int n = filter_calls++;
+    if (n >= filter_plan_n || strcmp(cmd, filter_cmds[n])) { CHECK(false); return -1; }
+    if (!filter_replies[n]) return -1;
+    snprintf(reply,cap,"%s",filter_replies[n]);
+    return (int)strlen(reply);
+}
+static bool filter_active(void) { return filter_stop_at < 0 || filter_calls < filter_stop_at; }
+static void filter_plan(const char *set, const char *data, const char *restore, bool read, int stop_at)
+{
+    filter_calls=0; filter_plan_n=read ? 3 : 2; filter_stop_at=stop_at;
+    filter_cmds[0]="ATCRA7E8"; filter_replies[0]=set;
+    if (read) { filter_cmds[1]="2144"; filter_replies[1]=data; }
+    filter_cmds[filter_plan_n-1]="ATCRA"; filter_replies[filter_plan_n-1]=restore;
+}
+static void test_elm_filter(void)
+{
+    char reply[256]; int n;
+    filter_plan("OK","614400","OK",true,-1);
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_OK);
+    CHECK(filter_calls==3 && n==6 && !strcmp(reply,"614400"));
+    filter_plan("?",NULL,"OK",false,-1);
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_UNSUPPORTED);
+    CHECK(filter_calls==2 && n==-1);
+    filter_plan(NULL,NULL,NULL,false,-1);
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_REINIT);
+    CHECK(filter_calls==2 && n==-1);
+    filter_plan("OK",NULL,"OK",true,-1);
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
+    CHECK(filter_calls==3 && n==-1);
+    filter_plan("OK","614400","?",true,-1);
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_REINIT);
+    CHECK(filter_calls==3);
+    filter_plan("OK",NULL,"OK",false,1);
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
+    CHECK(filter_calls==2 && n==-1);
+    filter_plan("OK",NULL,"OK",false,0);
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
+    CHECK(filter_calls==0);
+    filter_plan("OK",NULL,"OK",false,-1);
+    CHECK(elm_filtered_read(filter_tx,filter_active,"7EX","2144",reply,sizeof reply,100,&n)==ELM_FILTER_READ_FAILED);
+    CHECK(filter_calls==0);
+}
+
+static void test_crafter_profile(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n = custom_pids_load("../../examples/crafter-ba5176.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==8);
+    if (n!=8) return;
+    unsigned groups=0;
+    for (size_t j=0;j<n;j++) {
+        uint8_t mask=custom_pid_query_mask(pids,n,j);
+        if (!(mask & ((1u<<j)-1))) groups++;
+        CHECK(mask == (j<3?0x07:j<5?0x18:0xE0));
+        CHECK(pids[j].reply_bytes==26 && !pids[j].diesel_cylinders);
+        CHECK(!strcmp(pids[j].header,"7E0") && !strcmp(pids[j].reply_header,"7E8"));
+        CHECK(custom_pid_pattern_valid(pids[j].reply_pattern,24));
+    }
+    CHECK(groups==3 && custom_pid_query_mask(pids,n,n)==0);
+    custom_pid_t other=pids[0]; other.diesel_cylinders=5;
+    CHECK(custom_pid_query_mask(&other,1,0)==1);
+    CHECK(custom_pid_pattern_matches("aB??**++",(uint8_t[]){0xAB,255,0,254},4));
+    CHECK(!custom_pid_pattern_matches("AB??**++",(uint8_t[]){0xAB,255,255,254},4));
+    CHECK(!custom_pid_pattern_matches("AB??**++",(uint8_t[]){0xAB,255,0,0},4));
+    CHECK(!custom_pid_pattern_valid("A?",1));
+    CHECK(!custom_pid_pattern_valid("??",2));
+    CHECK(!custom_pid_pattern_valid("??",0));
+    CHECK(!custom_pid_pattern_valid("G0",1));
+
+    uint8_t data[24]; float value;
+    const char *reply68="614417657F080A50176530250000250000250000250000250000";
+    CHECK(elm_reply_data(reply68,"6144",26,data,sizeof data)==24);
+    CHECK(custom_pid_decode(&pids[0],data,24,&value) && NEAR(value,50));
+    CHECK(custom_pid_decode(&pids[1],data,24,&value) && NEAR(value,80.45f));
+    CHECK(custom_pid_decode(&pids[2],data,24,&value));
+    data[2]=255;
+    CHECK(!custom_pid_decode(&pids[0],data,24,&value));
+    CHECK(custom_pid_decode(&pids[1],data,24,&value)); /* independent saturated field */
+    data[4]=0x0B;
+    for (size_t j=0;j<3;j++) CHECK(!custom_pid_decode(&pids[j],data,24,&value));
+    CHECK(!custom_pid_decode(&pids[0],data,23,&value));
+
+    const char *reply67="6143053C00053C0071FF8171FF7F016900274600076400050900";
+    CHECK(elm_reply_data(reply67,"6143",26,data,sizeof data)==24);
+    CHECK(custom_pid_decode(&pids[3],data,24,&value) && NEAR(value,2.5f));
+    CHECK(custom_pid_decode(&pids[4],data,24,&value) && NEAR(value,-2.5f));
+    data[8]=0;
+    CHECK(!custom_pid_decode(&pids[3],data,24,&value));
+    CHECK(custom_pid_decode(&pids[4],data,24,&value));
+
+    const char *reply73="6149131B105C0A0C087805176500250000250000250000250000";
+    CHECK(elm_reply_data(reply73,"6149",26,data,sizeof data)==24);
+    CHECK(custom_pid_decode(&pids[5],data,24,&value) && NEAR(value,16.5f*10/37));
+    CHECK(custom_pid_decode(&pids[6],data,24,&value) && NEAR(value,125));
+    CHECK(custom_pid_decode(&pids[7],data,24,&value) && NEAR(value,5.5f*10000/14/60));
+    data[23]=1;
+    for(size_t j=5;j<8;j++) CHECK(!custom_pid_decode(&pids[j],data,24,&value));
+    pids[1].reply_header[2]='9';
+    CHECK(custom_pid_query_mask(pids,n,0)==5 && custom_pid_query_mask(pids,n,1)==2);
+
+    const char *path="/tmp/carmind_test_profile.csv";
+    FILE *f=fopen(path,"w");
+    fputs("2144,MissingLength,0,255,g,A,7E0,,,080A**,7E8\n"
+          "2144,MissingPattern,0,255,g,A,7E0,,5,,7E8\n"
+          "2144,BadPattern,0,255,g,A,7E0,,5,080A?F,7E8\n"
+          "2144,ShortPattern,0,255,g,A,7E0,,5,080A,7E8\n"
+          "2144,BadReceive,0,255,g,A,7E0,,5,080A**,7EX\n"
+          "2144,BroadcastRx,0,255,g,A,7E0,,5,080A**,7DF\n"
+          "2144,SameRx,0,255,g,A,7E0,,5,080A**,7E0\n"
+          "2144,Good,0,255,g,C,7E0,,5,080A**,7E8\n",f);
+    fclose(f);
+    n=custom_pids_load(path,pids,CUSTOM_PID_MAX);
+    CHECK(n==1 && !strcmp(pids[0].name,"Good"));
+    unlink(path);
+}
+
 static void test_dtc_decode(void)
 {
     const uint8_t raw[] = {0x03, 0x00, 0x01, 0x71, 0x42, 0x02, 0xC1, 0x23, 0x00, 0x00};
@@ -728,6 +849,8 @@ int main(void)
     test_formula();
     test_custom_csv();
     test_elm_reply();
+    test_elm_filter();
+    test_crafter_profile();
     test_dtc_decode();
     test_fault_engine();
     test_ecu_select();

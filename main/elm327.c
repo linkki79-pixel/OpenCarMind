@@ -146,6 +146,9 @@ static char              s_explore_proto;     /* protocol digit that answered wh
 EXT_RAM_BSS_ATTR static char s_explore_json[256];
 static volatile uint32_t s_link_epoch;
 static volatile int64_t  s_link_up_ms;
+static bool s_adapter_reinit;       /* receive filter could not be restored; no more OBD commands this drive */
+static bool s_filter_blocked;
+static uint32_t s_filter_blocked_epoch;
 
 static void show_prompt(const char *text, uint32_t ms)
 {
@@ -415,34 +418,58 @@ static void set_header(const char *hdr)
     else s_cur_header[0] = 0;
 }
 
+static bool custom_read_active(void)
+{
+    return s_link_up && !s_halt && !s_explore_req && !s_adapter_reinit;
+}
+
 static bool poll_custom(size_t idx)
 {
     custom_pid_t *c = &s_custom[idx];
     const bool strict = c->reply_bytes || c->diesel_cylinders;
-    /* Do not keep a stale value when a strict acquisition fails. */
+    const uint8_t members = custom_pid_query_mask(s_custom,s_custom_n,idx);
     if (strict) {
-        STATUS_LOCK(); g_status.obd.custom_valid &= ~(1u << idx); STATUS_UNLOCK();
+        STATUS_LOCK(); g_status.obd.custom_valid &= (uint8_t)~members; STATUS_UNLOCK();
     }
+    if (!custom_read_active()) return false;
     if (c->reply_bytes && strlen(s_default_header) != 3) return false;
     if (c->header[0] && !s_default_header[0]) return false;
+    uint32_t epoch = s_link_epoch;
+    if (c->reply_header[0] && s_filter_blocked && s_filter_blocked_epoch == epoch) return false;
     const char *hdr = c->header[0] ? c->header : s_poll_header;
     if (strcmp(s_cur_header, hdr) != 0) set_header(hdr);
-    if (strcmp(s_cur_header, hdr) != 0) return false;
+    if (strcmp(s_cur_header, hdr) != 0 || !custom_read_active()) return false;
     char resp[256];
-    int rc = elm_transact(c->cmd, resp, sizeof resp, CONFIG_OBD_ELM_TIMEOUT_MS);
-    if (rc <= 0 || resp_is_error(resp)) return false;
+    int rc = -1;
+    if (c->reply_header[0]) {
+        elm_filter_result_t f = elm_filtered_read(elm_transact,custom_read_active,c->reply_header,c->cmd,
+                                                   resp,sizeof resp,CONFIG_OBD_ELM_TIMEOUT_MS,&rc);
+        if (f == ELM_FILTER_UNSUPPORTED || f == ELM_FILTER_REINIT) {
+            s_filter_blocked = true;
+            s_filter_blocked_epoch = epoch;
+            /* All receive-filtered values are unavailable on this link, not only this group. */
+            uint8_t blocked = 0;
+            for (size_t j=0;j<s_custom_n;j++) if (s_custom[j].reply_header[0]) blocked |= (uint8_t)(1u << j);
+            STATUS_LOCK(); g_status.obd.custom_valid &= (uint8_t)~blocked; STATUS_UNLOCK();
+            sys_event(EV_WARN,"Custom PID receive filter unavailable; disabled for this adapter link");
+        }
+        if (f == ELM_FILTER_REINIT) s_adapter_reinit = true;
+        if (f != ELM_FILTER_OK) return false;
+    } else rc = elm_transact(c->cmd, resp, sizeof resp, CONFIG_OBD_ELM_TIMEOUT_MS);
+    if (rc <= 0 || resp_is_error(resp) || !custom_read_active() || s_link_epoch != epoch) return false;
     uint8_t b[64];
     int n = strict ? elm_reply_data(resp, c->prefix, c->reply_bytes, b, sizeof b)
                    : bytes_after_prefix(resp, c->prefix, b, sizeof b, NULL, 0);
     if (n <= 0) return false;
-    float v;
-    bool ok = strict ? custom_pid_eval_strict(c->formula, b, n, &v) : custom_pid_eval(c->formula, b, n, &v);
-    if (!ok) return false;
+    float values[CUSTOM_PID_MAX];
+    uint8_t valid = 0;
+    for (size_t j=0;j<s_custom_n;j++)
+        if ((members & (1u << j)) && custom_pid_decode(&s_custom[j],b,(size_t)n,&values[j])) valid |= (uint8_t)(1u << j);
     STATUS_LOCK();
-    g_status.obd.custom[idx] = v;
-    g_status.obd.custom_valid |= 1 << idx;
+    for (size_t j=0;j<s_custom_n;j++) if (valid & (1u << j)) g_status.obd.custom[j] = values[j];
+    g_status.obd.custom_valid |= valid;
     STATUS_UNLOCK();
-    return true;
+    return (valid & (1u << idx)) != 0;
 }
 
 static void poll_dtcs(void)
@@ -628,6 +655,12 @@ static bool elm_initialise(void)
         if (rc == -1) obd_ble_adapter_rejected("no ELM327 reply");
         return false;
     }
+    if (s_adapter_reinit && (rc <= 0 || resp_is_error(resp) ||
+        (!strstr(resp,"ELM") && !strstr(resp,"STN") && !strstr(resp,"OBDLink")))) {
+        sys_event(EV_WARN,"Adapter reset not confirmed after receive-filter failure");
+        return false;
+    }
+    s_adapter_reinit = false;  /* adapter reset answered before ordinary traffic */
 #if CONFIG_OBD_BLE_PAIR_CONFIRM
     /* it answered with a prompt: an ELM327-style adapter. A new one is not used before the user says yes (obd_pair.h) */
     if (!obd_ble_adapter_confirmed()) return false;
@@ -756,7 +789,8 @@ static bool elm_initialise(void)
     STATUS_UNLOCK();
     for (size_t i = 0; i < s_custom_n; i++)
         sdlog_meta_set_custom(i, s_custom[i].cmd, s_custom[i].name, s_custom[i].unit, s_custom[i].formula, s_custom[i].header,
-                              s_custom[i].diesel_cylinders, s_custom[i].reply_bytes);
+                              s_custom[i].diesel_cylinders, s_custom[i].reply_bytes,
+                              s_custom[i].reply_pattern, s_custom[i].reply_header);
     return true;
 }
 
@@ -772,6 +806,7 @@ static void end_drive(sched_job_t poll_job)
     STATUS_LOCK();
     if (g_status.ble == BLE_ST_LOGGING) g_status.ble = BLE_ST_ELM_INIT;
     memset(g_status.obd.valid, 0, sizeof g_status.obd.valid);
+    g_status.obd.custom_valid = 0;
     STATUS_UNLOCK();
 #if BOARD_MOSAICO
     /* the field core dump was a stack overflow in this task: every drive reports how much of its stack was never used */
@@ -834,8 +869,17 @@ static void run_explore(void)
     int n = 0, pick = -1;
 
     s_cur_header[0] = 0;
-    elm_transact("ATZ", resp, sizeof resp, 4000);
+    int reset_rc = elm_transact("ATZ", resp, sizeof resp, 4000);
     sched_kick();
+    if (s_adapter_reinit && (reset_rc <= 0 || resp_is_error(resp) ||
+        (!strstr(resp,"ELM") && !strstr(resp,"STN") && !strstr(resp,"OBDLink")))) {
+        show_prompt("Adapter reset not confirmed", 10000);
+        sched_end(job);
+        sched_set_expected(job,false);
+        s_exploring = false;
+        return;
+    }
+    s_adapter_reinit = false;
     static const char *init[] = {"ATE0", "ATL0", "ATS0", "ATH0", "ATAT1", "ATST32"};
     for (size_t i = 0; i < sizeof init / sizeof init[0]; i++) { elm_transact(init[i], resp, sizeof resp, CONFIG_OBD_ELM_TIMEOUT_MS); sched_kick(); }
 
@@ -969,6 +1013,13 @@ static void obd_task(void *arg)
         if (poll_job < 0) poll_job = sched_register("obd_poll", 1000, 30000, true);
         sched_set_expected(poll_job, true);
 
+        uint8_t custom_slots[CUSTOM_PID_MAX];
+        int nc = 0;
+        for (size_t j=0;j<s_custom_n;j++) {
+            if ((int)j == s_injection_idx) continue;
+            uint8_t mask = custom_pid_query_mask(s_custom,s_custom_n,j);
+            if (!(mask & ((1u << j)-1))) custom_slots[nc++] = (uint8_t)j;
+        }
         int slow_i = 0, raw_i = 0, slow_passes = 0;
         int64_t last_dtc = 0, last_rv = 0;
         int consecutive_fail = 0;
@@ -1006,8 +1057,8 @@ static void obd_task(void *arg)
                 STATUS_UNLOCK();
             }
             /* a few slow PIDs per cycle, round robin; the injection input has its own slot */
-            int total_slow = ns + (int)s_custom_n - (s_injection_idx >= 0 ? 1 : 0);
-            for (int k = 0; k < SLOW_PER_CYCLE && total_slow > 0 && s_link_up && !s_halt; k++) {
+            int total_slow = ns + nc;
+            for (int k = 0; k < SLOW_PER_CYCLE && total_slow > 0 && s_link_up && !s_halt && !s_adapter_reinit; k++) {
                 int idx = (slow_i++) % total_slow;
                 if (idx < ns) {
                     bool ok = poll_pid(slow[idx]);
@@ -1018,12 +1069,11 @@ static void obd_task(void *arg)
                     any_ok |= ok;
                 }
                 else {
-                    int custom_idx = idx - ns;
-                    if (s_injection_idx >= 0 && custom_idx >= s_injection_idx) custom_idx++;
-                    poll_custom((size_t)custom_idx);
+                    poll_custom(custom_slots[idx - ns]);
                 }
                 if (slow_i % total_slow == 0) slow_passes++;
             }
+            if (s_adapter_reinit || !s_link_up || s_halt || s_explore_req) { sched_end(poll_job); break; }
             if (strcmp(s_cur_header, s_poll_header) != 0) set_header(s_poll_header);
             /* raw-only PIDs: one per cycle, only every Nth pass, so the fast loop stays quick */
             if (nr > 0 && slow_passes % RAW_EVERY_SLOW_PASSES == 0 && (slow_i % SLOW_PER_CYCLE) == 0) {
@@ -1059,7 +1109,7 @@ static void obd_task(void *arg)
                     }
                 }
             }
-            if (!s_link_up || s_halt) { sched_end(poll_job); break; }
+            if (!s_link_up || s_halt || s_adapter_reinit || s_explore_req) { sched_end(poll_job); break; }
 
             if (any_ok) {
                 consecutive_fail = 0;

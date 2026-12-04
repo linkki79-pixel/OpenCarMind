@@ -136,6 +136,8 @@ static void write_example(const char *path)
           "#  Header   = 0 for functional (broadcast) addressing, or an 11-bit CAN ECU id such as 7E0\n"
           "# Optional eighth column DieselCylinders (1..16): only for verified total mg/cyc per cylinder.\n"
           "# Optional ninth column ReplyBytes: exact application reply length incl. service/id; physical 11-bit CAN header required.\n"
+          "# Optional tenth ReplyPattern: data bytes after prefix; hex pairs, ?? any, ** except FF, ++ except 00/FF.\n"
+          "# Optional eleventh ReplyHeader: exact 11-bit CAN receive ID (requires ReplyBytes and ReplyPattern).\n"
           "# Tire pressure (TPMS) is manufacturer specific: look up your make's mode-22 DIDs and add them here.\n"
           "ModePID,Description,Min,Max,Units,Formula,Header\n"
           "0133,Baro,0,255,kPa,A,0\n"
@@ -158,6 +160,59 @@ static bool all_hex(const char *s)
     return true;
 }
 
+bool custom_pid_pattern_valid(const char *pattern, size_t bytes)
+{
+    if (!pattern || bytes == 0 || bytes > 64 || strlen(pattern) != 2 * bytes) return false;
+    for (size_t i = 0; i < bytes; i++) {
+        char a = pattern[2*i], b = pattern[2*i+1];
+        if ((a == '?' || a == '*' || a == '+') && a == b) continue;
+        if (!isxdigit((unsigned char)a) || !isxdigit((unsigned char)b)) return false;
+    }
+    return true;
+}
+
+bool custom_pid_pattern_matches(const char *pattern, const uint8_t *data, size_t bytes)
+{
+    if (!pattern || !data || !custom_pid_pattern_valid(pattern, bytes)) return false;
+    for (size_t i = 0; i < bytes; i++) {
+        char a = pattern[2*i], b = pattern[2*i+1];
+        if (a == '?') continue;
+        if (a == '*' || a == '+') {
+            if (data[i] == 255 || (a == '+' && data[i] == 0)) return false;
+            continue;
+        }
+        char pair[3] = {a,b,0};
+        if (data[i] != (uint8_t)strtol(pair, NULL, 16)) return false;
+    }
+    return true;
+}
+
+uint8_t custom_pid_query_mask(const custom_pid_t *pids, size_t count, size_t index)
+{
+    if (!pids || index >= count || count > CUSTOM_PID_MAX) return 0;
+    const custom_pid_t *a = &pids[index];
+    uint8_t mask = (uint8_t)(1u << index);
+    if (!a->reply_header[0] || !a->reply_pattern[0] || !a->reply_bytes || a->diesel_cylinders) return mask;
+    for (size_t j = 0; j < count; j++) {
+        const custom_pid_t *b = &pids[j];
+        if (!b->diesel_cylinders && b->reply_pattern[0] && b->reply_bytes == a->reply_bytes &&
+            !strcasecmp(a->cmd,b->cmd) && !strcasecmp(a->header,b->header) &&
+            !strcasecmp(a->reply_header,b->reply_header) && !strcmp(a->prefix,b->prefix))
+            mask |= (uint8_t)(1u << j);
+    }
+    return mask;
+}
+
+bool custom_pid_decode(const custom_pid_t *pid, const uint8_t *data, size_t bytes, float *result)
+{
+    if (!pid || !data || !result || !bytes || bytes > 64) return false;
+    if (pid->reply_bytes && bytes + strlen(pid->prefix)/2 != pid->reply_bytes) return false;
+    if (pid->reply_pattern[0] && !custom_pid_pattern_matches(pid->reply_pattern,data,bytes)) return false;
+    return pid->reply_bytes || pid->diesel_cylinders
+         ? custom_pid_eval_strict(pid->formula,data,(int)bytes,result)
+         : custom_pid_eval(pid->formula,data,(int)bytes,result);
+}
+
 static bool read_only_service(const char *cmd)
 {
     return strncmp(cmd, "01", 2) == 0 || strncmp(cmd, "09", 2) == 0 || strncmp(cmd, "21", 2) == 0 || strncmp(cmd, "22", 2) == 0;
@@ -170,7 +225,7 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
         write_example(path);
         return 0;
     }
-    char line[200];
+    char line[384];
     size_t n = 0;
     while (n < max && fgets(line, sizeof line, f)) {
         /* A truncated row is not a definition. Discard its remaining bytes. */
@@ -182,11 +237,11 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
         trim(line);
         if (!line[0] || line[0] == '#') continue;
         if (strncasecmp(line, "ModePID", 7) == 0) continue;
-        char *f7[9] = {0};
+        char *f7[11] = {0};
         int k = 0;
         char *p = line;
         f7[k++] = p;
-        while (k < 9 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
+        while (k < 11 && (p = strchr(p, ',')) != NULL) { *p++ = 0; f7[k++] = p; }
         if (k < 6) { ESP_LOGW(TAG, "skip malformed line: %s", line); continue; }
         if (strchr(f7[k-1], ',')) { sys_event(EV_WARN, "Custom PID refused: extra CSV columns"); continue; }
         for (int i = 0; i < k; i++) trim(f7[i]);
@@ -221,7 +276,7 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
             }
             c->diesel_cylinders = (uint8_t)cylinders;
         }
-        if (k == 9 && f7[8][0]) {
+        if (k >= 9 && f7[8][0]) {
             char *end;
             long length = strtol(f7[8], &end, 10);
             if (*end || length <= (long)(L/2) || length > (long)(64+L/2) ||
@@ -231,6 +286,22 @@ size_t custom_pids_load(const char *path, custom_pid_t *out, size_t max)
                 continue;
             }
             c->reply_bytes = (uint8_t)length;
+        }
+        if (k >= 10 && f7[9][0]) {
+            if (!c->reply_bytes || !custom_pid_pattern_valid(f7[9], c->reply_bytes-L/2)) {
+                sys_event(EV_WARN, "Custom PID %s refused: invalid reply pattern", c->cmd);
+                continue;
+            }
+            snprintf(c->reply_pattern, sizeof c->reply_pattern, "%s", f7[9]);
+        }
+        if (k == 11 && f7[10][0]) {
+            if (!c->reply_pattern[0] || strlen(f7[10]) != 3 || !all_hex(f7[10]) ||
+                strtol(f7[10], NULL, 16) > 0x7FF || strtol(f7[10], NULL, 16) == 0x7DF ||
+                strcasecmp(f7[10], c->header) == 0) {
+                sys_event(EV_WARN, "Custom PID %s refused: invalid receive header", c->cmd);
+                continue;
+            }
+            snprintf(c->reply_header, sizeof c->reply_header, "%s", f7[10]);
         }
         char m[3] = {c->cmd[0], c->cmd[1], 0};
         int mode = (int)strtol(m, NULL, 16) + 0x40;

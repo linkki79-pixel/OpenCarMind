@@ -92,3 +92,25 @@ int elm_reply_data(const char *reply, const char *prefix, size_t expected_bytes,
     memcpy(out, data+pre, used-(size_t)pre);
     return (int)(used-(size_t)pre);
 }
+
+elm_filter_result_t elm_filtered_read(elm_reply_tx_t tx, bool (*active)(void),
+                                      const char *header, const char *query,
+                                      char *reply, size_t cap, uint32_t timeout_ms, int *received)
+{
+    if (!tx || !active || !header || strlen(header) != 3 || !query || !reply || !cap || !received)
+        return ELM_FILTER_READ_FAILED;
+    if (digit(header[0]) < 0 || digit(header[0]) > 7 || digit(header[1]) < 0 || digit(header[2]) < 0)
+        return ELM_FILTER_READ_FAILED;
+    *received = -1;
+    if (!active()) return ELM_FILTER_READ_FAILED;
+    char cmd[9] = "ATCRA", ack[64];
+    memcpy(cmd+5,header,3);
+    cmd[8] = 0;
+    int rc = tx(cmd,ack,sizeof ack,timeout_ms);
+    bool set = rc > 0 && !strcmp(ack,"OK");
+    if (set && active()) *received = tx(query,reply,cap,timeout_ms);
+    rc = tx("ATCRA",ack,sizeof ack,timeout_ms);
+    if (rc <= 0 || strcmp(ack,"OK")) return ELM_FILTER_REINIT;
+    if (!set) return ELM_FILTER_UNSUPPORTED;
+    return *received > 0 && active() ? ELM_FILTER_OK : ELM_FILTER_READ_FAILED;
+}

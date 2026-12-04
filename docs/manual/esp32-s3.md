@@ -270,9 +270,13 @@ No vehicle-specific quantity PID is supplied here. Verify the total quantity and
 
 ### Strict custom PID replies
 
-For a verified custom PID with a fixed application reply length, the optional ninth column \`ReplyBytes\` specifies the total byte count including the positive service and identifier. Leave \`DieselCylinders\` (the eighth column) blank if the PID is not an injection quantity. Use an explicit verified 11-bit CAN request header, not 7DF or a functional/broadcast address. The existing six-, seven- and eight-column definitions remain supported.
+For a verified custom PID with a fixed application reply length, the optional ninth column `ReplyBytes` specifies the total byte count including the positive service and identifier. Leave `DieselCylinders` (the eighth column) blank if the PID is not an injection quantity. Use an explicit verified 11-bit CAN request header, not 7DF or a functional/broadcast address. The existing six-, seven- and eight-column definitions remain supported.
 
-With \`ReplyBytes\`, the board accepts only one complete reply with the expected prefix, byte count and ordered ELM formatted multi-frame sequence (or a single fully assembled application message). A failed acquisition clears that custom value rather than reusing it. The strict parser also applies to opted-in diesel injection inputs. This is a framing check, not proof of ECU identity, physical scaling, or correct CAN sender addressing. Confirm these independently before relying on a custom PID.
+With `ReplyBytes`, the board accepts only one complete reply with the expected prefix, byte count and ordered ELM formatted multi-frame sequence (or a single fully assembled application message). A failed acquisition clears that custom value rather than reusing it. The strict parser also applies to opted-in diesel injection inputs. This is a framing check, not proof of ECU identity, physical scaling, or correct CAN sender addressing. Confirm these independently before relying on a custom PID.
+
+For a known fixed-length reply, optional tenth column ReplyPattern checks every data byte after the service/identifier prefix. Each pair is an exact hexadecimal byte, ?? for any byte, ** for any byte except FF, or ++ for any byte except 00 and FF. The last two tokens can reject clipped values. A malformed or mismatched pattern never becomes a valid measurement. Optional eleventh column ReplyHeader specifies the exact 11-bit adapter receive filter; both ReplyBytes and ReplyPattern are required. The adapter must acknowledge filter setup and restoration. Unsupported filters disable these inputs for the current link; failed restoration ends the drive before further polling and requires adapter reset. Adapter acknowledgements do not independently prove a clone implements filtering correctly.
+
+Rows sharing request, response length, and explicit receive filter are read together when pattern-checked and not injection inputs. Each row still validates its own pattern/formula. This does not change ordinary CSV definitions.
 
 ### Fill-ups
 

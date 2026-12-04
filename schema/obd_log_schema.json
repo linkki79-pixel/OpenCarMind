@@ -730,7 +730,9 @@
           "formula": "",
           "header": "",
           "diesel_cylinders": "optional cylinder count for injection estimates",
-          "reply_bytes": "optional expected application reply length including service and identifier"
+          "reply_bytes": "optional expected application reply length including service and identifier",
+          "reply_pattern": "optional data-byte validation pattern",
+          "reply_header": "optional adapter receive filter"
         }
       ],
       "time_sync": {
