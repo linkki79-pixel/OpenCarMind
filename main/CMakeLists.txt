@@ -32,7 +32,7 @@ if(ocm_target STREQUAL "esp32s31")
     list(APPEND ocm_board_reqs espcoredump)                       # the reset history names the crash in the core dump (2.1.1)
     set(ocm_ml_dir "${CMAKE_CURRENT_LIST_DIR}/../ml/onboard_s31")   # CarMind E.V (ev/) and R.E.V (rev/) re-quantized for the S31
 else()
-    set(ocm_board_srcs "display.c")
+    set(ocm_board_srcs "display.c" "ui_custom_s3.c")
     set(ocm_board_reqs perfmon)                                      # Xtensa PMU (cpu_monitor.c)
     set(ocm_ml_dir "${CMAKE_CURRENT_LIST_DIR}/../ml/onboard")
 endif()

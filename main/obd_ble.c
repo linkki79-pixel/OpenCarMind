@@ -714,7 +714,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         s_conn = BLE_HS_CONN_HANDLE_NONE;
         s_ready = false;
         elm_link_changed(false);
-        STATUS_LOCK(); memset(g_status.obd.valid, 0, sizeof g_status.obd.valid); STATUS_UNLOCK();
+        STATUS_LOCK(); memset(g_status.obd.valid, 0, sizeof g_status.obd.valid); g_status.obd.custom_valid=0; g_status.obd.fuel_lph_calc=-1; g_status.obd.fuel_src=0; STATUS_UNLOCK();
         start_scan();
         return 0;
 

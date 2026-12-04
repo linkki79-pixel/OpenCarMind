@@ -33,12 +33,15 @@ typedef struct {
     /* user PIDs from /sdcard/obd/custom_pids.csv (tire pressure, oil pressure, ...) */
     float    custom[8];
     uint8_t  custom_valid;      /* bitmask */
+    uint32_t custom_at_ms[8];  /* last successful read; validity still requires the bit */
     char     custom_name[8][16];
     char     custom_unit[8][8];
     uint8_t  custom_count;
     /* fuel and economy, worked out per row by elm327.c (econ.h); negative = unknown */
     float    fuel_lph_calc;     /* best available fuel rate, L/h */
     uint8_t  fuel_src;          /* fuel_src_t: none, car PID, MAF, model, physics, learned or injection estimate */
+    bool     diesel_fuel;       /* diesel or unresolved fuel identity: factory fuel models suppressed */
+    uint32_t fuel_at_ms;        /* end of the last fuel selection row */
     double   trip_km;           /* this drive, counted while the fuel rate was known */
     float    trip_fuel_l;
     float    econ_trip_kpl;     /* km/L over the drive so far */

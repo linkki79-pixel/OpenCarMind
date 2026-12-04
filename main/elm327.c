@@ -568,7 +568,16 @@ static bool poll_custom_read(size_t idx, uint8_t members, char *resp, size_t cap
     for(size_t j=0;j<s_custom_n;j++)
         if ((members&(1u<<j)) && custom_pid_decode(&s_custom[j],b,(size_t)n,&values[j])) valid|=(uint8_t)(1u<<j);
     STATUS_LOCK();
-    for(size_t j=0;j<s_custom_n;j++) if(valid&(1u<<j))g_status.obd.custom[j]=values[j];
+    if(!custom_read_active() || s_link_epoch!=epoch){
+        STATUS_UNLOCK();
+        *capture_status=ELM_CAPTURE_LINK_CHANGED;
+        return false;
+    }
+    uint32_t at=(uint32_t)(esp_timer_get_time()/1000);
+    for(size_t j=0;j<s_custom_n;j++) if(valid&(1u<<j)){
+        g_status.obd.custom[j]=values[j];
+        g_status.obd.custom_at_ms[j]=at;
+    }
     g_status.obd.custom_valid|=valid;
     STATUS_UNLOCK();
     return (valid&(1u<<idx))!=0;
@@ -992,6 +1001,8 @@ static bool elm_initialise(void)
     STATUS_LOCK();
     g_status.obd.custom_count = s_custom_n;
     g_status.obd.custom_valid = 0;
+    memset(g_status.obd.custom_at_ms,0,sizeof g_status.obd.custom_at_ms);
+    g_status.obd.diesel_fuel=rev_diesel_identity_suppressed(&s_fuel_identity);
     for (size_t i = 0; i < s_custom_n; i++) {
         snprintf(g_status.obd.custom_name[i], sizeof g_status.obd.custom_name[i], "%s", s_custom[i].name);
         snprintf(g_status.obd.custom_unit[i], sizeof g_status.obd.custom_unit[i], "%s", s_custom[i].unit);
@@ -1347,6 +1358,7 @@ static void obd_task(void *arg)
         int64_t drive_start_ms = esp_timer_get_time() / 1000;
         STATUS_LOCK();                                    /* a new drive starts with no fuel or economy figures */
         g_status.obd.fuel_lph_calc = -1; g_status.obd.fuel_src = 0; g_status.obd.trip_km = 0; g_status.obd.trip_fuel_l = 0;
+        g_status.obd.fuel_at_ms=0;g_status.obd.diesel_fuel=rev_diesel_identity_suppressed(&s_fuel_identity);
         g_status.obd.econ_trip_kpl = -1; g_status.obd.econ_inst_kpl = -1;
         g_status.obd.fuel_lph_raw = -1; g_status.obd.fuel_cal = rev_diesel_identity_suppressed(&s_fuel_identity)?1.0f:rev_cal_factor(); g_status.obd.trip_fuel_raw_l = 0;
         g_status.obd.torque_nm = NAN; g_status.obd.torque_src = 0; g_status.obd.tank_left_l = -1; g_status.obd.tank_range_km = -1;
@@ -1590,6 +1602,7 @@ static void obd_task(void *arg)
                         (rev_diesel_read_fresh(&s_diesel_cycle.speed,now_ms,2000)?s_diesel_cycle.speed.value:-1):kph,lph);
                     STATUS_LOCK();
                     g_status.obd.fuel_lph_calc = snap.fuel_lph_calc;   g_status.obd.fuel_src = snap.fuel_src;
+                    g_status.obd.fuel_at_ms=now_ms;g_status.obd.diesel_fuel=suppress;
                     g_status.obd.trip_km = snap.trip_km;               g_status.obd.trip_fuel_l = snap.trip_fuel_l;
                     g_status.obd.econ_trip_kpl = snap.econ_trip_kpl;   g_status.obd.econ_inst_kpl = snap.econ_inst_kpl;
                     g_status.obd.fuel_lph_raw = snap.fuel_lph_raw;     g_status.obd.fuel_cal = snap.fuel_cal;

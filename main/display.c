@@ -24,6 +24,7 @@
 #include "sdlog.h"
 #include "power_state.h"
 #include "econ.h"
+#include "ui_custom_s3.h"
 #include "uploader.h"
 #include "sys_mode.h"
 #include "version.h"
@@ -137,11 +138,14 @@ static lv_obj_t *lbl_foot, *bar_cpu, *lbl_pow, *bar_pow, *lbl_cpu_val, *lbl_pow_
 /* ---- widgets, page 1 ---- */
 static lv_obj_t *scr1, *lbl_info;
 /* ---- widgets, page 2 (internals) ---- */
-#define N_PAGES 5
+#define BASE_PAGES 5
+#define N_PAGES 6
 #define P2_STD 12
-#define P2_CUSTOM 6   /* 2 x 3 rows: y 212..291, footer 292..307, dots 308..314 */
 #define P2_EVENTS 5
-static lv_obj_t *scr2, *p2_val[P2_STD], *p2_cap[P2_STD], *p2_cval[P2_CUSTOM], *p2_ccap[P2_CUSTOM], *p2_foot;
+static _Atomic int s_page_count=BASE_PAGES;
+static lv_obj_t *scr2, *p2_val[P2_STD], *p2_cap[P2_STD], *p2_foot;
+static lv_obj_t *scr5;
+static ui_custom_s3_t s_custom_view;
 static lv_obj_t *p2_ev_cap, *p2_ev_line[P2_EVENTS];
 /* ---- widgets, page 3 (faults) ---- */
 #define F_CARDS 2
@@ -154,7 +158,8 @@ static uint32_t s_fault_rev_shown;
 static lv_obj_t *scr4, *s4_head, *s4_stats, *s4_events;
 /* ---- shared overlays ---- */
 static lv_obj_t *banner, *banner_lbl, *prompt, *prompt_lbl, *hold_arc, *hold_lbl, *popup, *popup_lbl;
-static lv_obj_t *dots[N_PAGES][N_PAGES];   /* [screen][dot] */
+static lv_obj_t *dots[N_PAGES];           /* one indicator on the shared top layer, below banners */
+static int s_dots_count=-1;
 typedef struct { const char *cap; obd_field_t field; const char *fmt; } p2_item_t;
 static const p2_item_t P2_ITEMS[P2_STD] = {
     {"TIMING\xC2\xB0", F_timing,    "%.1f"},
@@ -390,18 +395,33 @@ static void build_page1(void)
     lv_obj_set_pos(lbl_info, 6, 26);
 }
 
-static void add_dots(lv_obj_t *scr, int page)
+/* Identical 6 px indicators on every page, but shared instead of allocating
+ * a separate set of dots per screen. Leave the top-layer banners above them. */
+static void build_dots(void)
 {
-    for (int i = 0; i < N_PAGES; i++) {
-        lv_obj_t *d = lv_obj_create(scr);
-        lv_obj_set_size(d, 6, 6);
-        lv_obj_set_style_radius(d, 3, 0);
-        lv_obj_set_style_border_width(d, 0, 0);
-        lv_obj_set_style_bg_color(d, lv_color_hex(i == page ? C_TEXT : C_BORDER), 0);
-        lv_obj_remove_flag(d, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_align(d, LV_ALIGN_BOTTOM_RIGHT, -8 - (N_PAGES - 1 - i) * 10, -6);
-        dots[page][i] = d;
+    for(int i=0;i<N_PAGES;i++){
+        lv_obj_t *d=lv_obj_create(lv_layer_top());
+        lv_obj_set_size(d,6,6);
+        lv_obj_set_style_radius(d,3,0);
+        lv_obj_set_style_border_width(d,0,0);
+        lv_obj_set_style_bg_color(d,lv_color_hex(C_BORDER),0);
+        lv_obj_remove_flag(d,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
+        dots[i]=d;
     }
+}
+
+static void update_page_dots(int count,int page)
+{
+    for(int j=0;j<N_PAGES;j++){
+        lv_obj_t *d=dots[j];
+        if(j>=count)lv_obj_add_flag(d,LV_OBJ_FLAG_HIDDEN);
+        else{
+            lv_obj_remove_flag(d,LV_OBJ_FLAG_HIDDEN);
+            if(count!=s_dots_count)lv_obj_align(d,LV_ALIGN_BOTTOM_RIGHT,-8-(count-1-j)*10,-6);
+            lv_obj_set_style_bg_color(d,lv_color_hex(j==page?C_TEXT:C_BORDER),0);
+        }
+    }
+    s_dots_count=count;
 }
 
 static void build_banner(void)
@@ -907,24 +927,6 @@ static void build_page2(void)
         lv_label_set_text(p2_val[i], "--");
         lv_obj_align(p2_val[i], LV_ALIGN_BOTTOM_LEFT, 0, 1);
     }
-    for (int i = 0; i < P2_CUSTOM; i++) {
-        int x = 4 + (i % 2) * 83, y = 212 + (i / 2) * 27;
-        lv_obj_t *t = lv_obj_create(scr2);
-        lv_obj_set_pos(t, x, y);
-        lv_obj_set_size(t, 81, 25);
-        lv_obj_set_style_bg_color(t, lv_color_hex(C_TILE), 0);
-        lv_obj_set_style_border_width(t, 1, 0);
-        lv_obj_set_style_border_color(t, lv_color_hex(C_BORDER), 0);
-        lv_obj_set_style_radius(t, 6, 0);
-        lv_obj_set_style_pad_all(t, 2, 0);
-        lv_obj_remove_flag(t, LV_OBJ_FLAG_SCROLLABLE);
-        p2_ccap[i] = make_label(t, &lv_font_montserrat_12, C_MUTED);
-        lv_obj_align(p2_ccap[i], LV_ALIGN_LEFT_MID, 0, 0);
-        p2_cval[i] = make_label(t, &lv_font_montserrat_16, C_TEXT);
-        lv_obj_align(p2_cval[i], LV_ALIGN_RIGHT_MID, 0, 0);
-        lv_obj_add_flag(t, LV_OBJ_FLAG_HIDDEN);
-        /* keep a handle to the tile through the caption's parent */
-    }
     p2_ev_cap = make_label(scr2, &lv_font_montserrat_12, C_MUTED);
     lv_label_set_text(p2_ev_cap, "RECENT EVENTS");
     for (int i = 0; i < P2_EVENTS; i++) {
@@ -948,6 +950,14 @@ static void refresh_page2(const app_status_t *st)
         if (new_units && it->field == F_odometer) lv_label_set_text(p2_cap[i], un == UNITS_METRIC ? "ODO km" : "ODO mi");
         if (new_units && it->field == F_dist_mil) lv_label_set_text(p2_cap[i], un == UNITS_METRIC ? "MIL km" : "MIL mi");
         if (it->field == F_fuel_rate) lv_obj_set_style_text_color(p2_val[i], lv_color_hex(C_TEXT), 0);   /* amber only below */
+        if (it->field == F_fuel_rate && o->diesel_fuel) {
+            /* The strict diesel picker, not an earlier cached standard PID. */
+            if(ui_custom_s3_fuel_fresh(o,live,(uint32_t)(esp_timer_get_time()/1000))){
+                lv_label_set_text_fmt(p2_val[i],"%.1f",(double)o->fuel_lph_calc);
+                lv_obj_set_style_text_color(p2_val[i],lv_color_hex(econ_src_is_estimate((fuel_src_t)o->fuel_src)?C_WARN:C_TEXT),0);
+            }else lv_label_set_text(p2_val[i],"--");
+            continue;
+        }
         if (it->field == F_fuel_rate && live && !OBD_HAS(o, it->field) && o->fuel_lph_calc >= 0) {
             /* no fuel-rate PID: show the rate worked out from MAF (or the model, in amber) */
             lv_label_set_text_fmt(p2_val[i], "%.1f", (double)o->fuel_lph_calc);
@@ -965,18 +975,8 @@ static void refresh_page2(const app_status_t *st)
     }
     if (st->pattern_windows) lv_label_set_text_fmt(p2_foot, "pattern %d  novelty %.1f  (%u/%lu)", st->pattern_id, st->pattern_novelty, st->pattern_used, (unsigned long)st->pattern_windows);
     else lv_label_set_text(p2_foot, "pattern: first window pending");
-    for (int i = 0; i < P2_CUSTOM; i++) {
-        lv_obj_t *tile = lv_obj_get_parent(p2_ccap[i]);
-        if (i >= o->custom_count) { lv_obj_add_flag(tile, LV_OBJ_FLAG_HIDDEN); continue; }
-        lv_obj_remove_flag(tile, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text_fmt(p2_ccap[i], "%.9s", o->custom_name[i]);
-        if (live && (o->custom_valid & (1 << i))) lv_label_set_text_fmt(p2_cval[i], "%.4g%s", o->custom[i], o->custom_unit[i][0] ? o->custom_unit[i] : "");
-        else lv_label_set_text(p2_cval[i], "--");
-    }
-
-    /* recent events fill the space under the custom tiles: caption plus as many lines as fit above the footer (y 292) */
-    int shown = o->custom_count < P2_CUSTOM ? o->custom_count : P2_CUSTOM;
-    int top = 212 + ((shown + 1) / 2) * 27;
+    /* Custom readings have their own optional page. Events keep their space. */
+    int top = 212;
     int fit = (292 - (top + 16)) / 15;
     if (fit > P2_EVENTS) fit = P2_EVENTS;
     if (fit < 1) lv_obj_add_flag(p2_ev_cap, LV_OBJ_FLAG_HIDDEN);
@@ -1037,7 +1037,7 @@ static lv_timer_t *s_refresh_timer;
 
 static lv_obj_t *page_screen(int page)
 {
-    return page == 0 ? scr0 : page == 1 ? scr1 : page == 2 ? scr2 : page == 3 ? scr3 : scr4;
+    return page>=0&&page<N_PAGES?s_screens[page]:scr0;
 }
 
 static void set_clock(const char *text, uint32_t color)
@@ -1053,6 +1053,10 @@ static void refresh_cb(lv_timer_t *t)
     EXT_RAM_BSS_ATTR static app_status_t st;   /* ~3 KB snapshot in PSRAM, off the LVGL task stack */
     status_get(&st);
     theme_tick(&st);
+    int count=st.obd.custom_count?N_PAGES:BASE_PAGES;
+    s_page_count=count;
+    if(s_page>=count)s_page=0;
+    if(s_dots_count!=count||s_shown_page!=s_page)update_page_dots(count,s_page);
 
     if (s_shown_page != s_page) {
         s_shown_page = s_page;
@@ -1168,6 +1172,10 @@ static void refresh_cb(lv_timer_t *t)
                                   un == UNITS_METRIC ? "km" : "mi");
             else snprintf(tank, sizeof tank, "Tank %.1f %s left", left, vol);
         } else snprintf(tank, sizeof tank, "Tank: learning %.1f of %.0f %s", rs.tank.band_l * rs.cal / gal, REV_TANK_READY_L / gal, vol);
+        if(o->diesel_fuel){
+            snprintf(fuel_life,sizeof fuel_life,"Drive fuel only");
+            snprintf(tank,sizeof tank,"Tank: unavailable");
+        }
         lv_label_set_text_fmt(lbl_info,
             "Adapter: %s\n" DISPLAY_ADAPTER_FMT "  rssi %d\n\nVIN: %s\nProto: %s\n\nMIL %s, %u DTC\nstored: %s\npending: %s\n"
             "Wi-Fi: %s %s\nClock: %s\nSD: %s\n\nSession s%06lu  %lu rows  up %lu min\nIntake %d\xC2\xB0  Oil %d\xC2\xB0  Amb %d\xC2\xB0\nThr %d%%  MAF %.1f g/s\n%s\n%s\n%s\n" CARMIND_SCREEN_NAME " " CARMIND_VERSION "\nBOOT: tap = page, 2 s = off, 8 s = forget",
@@ -1184,6 +1192,8 @@ static void refresh_cb(lv_timer_t *t)
         refresh_page3(&st);
     } else if (s_page == 4) {
         refresh_page4(&st);
+    } else if (s_page == 5) {
+        ui_custom_s3_refresh(&s_custom_view,o,live,(uint32_t)(esp_timer_get_time()/1000),C_MUTED,C_TEXT,C_WARN);
     }
 
     /* overlays shown on every page */
@@ -1291,9 +1301,12 @@ esp_err_t display_init(void)
     build_page2();
     build_page3();
     build_page4();
-    add_dots(scr0, 0); add_dots(scr1, 1); add_dots(scr2, 2); add_dots(scr3, 3); add_dots(scr4, 4);
+    scr5=make_screen();
+    ui_custom_s3_build(&s_custom_view,scr5,C_ACCENT,C_MUTED,C_TEXT);
+    build_dots();
+    update_page_dots(BASE_PAGES,0);
     build_banner();
-    s_screens[0] = scr0; s_screens[1] = scr1; s_screens[2] = scr2; s_screens[3] = scr3; s_screens[4] = scr4;
+    s_screens[0] = scr0; s_screens[1] = scr1; s_screens[2] = scr2; s_screens[3] = scr3; s_screens[4] = scr4; s_screens[5]=scr5;
     lv_screen_load(scr0);
     s_shown_page = 0;
     s_refresh_timer = lv_timer_create(refresh_cb, 100, NULL);
@@ -1306,10 +1319,17 @@ int display_current_page(void) { return s_page; }
 
 void display_next_page(void)
 {
-    s_page = (s_page + 1) % N_PAGES;
+    s_page = (s_page + 1) % s_page_count;
     /* switch right away so the button feels immediate; the timer would otherwise add up to 100 ms */
     if (lvgl_port_lock(50)) {
         s_shown_page = s_page;
+        update_page_dots(s_page_count,s_page);
+        if(s_page==5){
+            EXT_RAM_BSS_ATTR static app_status_t st;
+            status_get(&st);
+            ui_custom_s3_refresh(&s_custom_view,&st.obd,st.ble==BLE_ST_LOGGING,
+                                 (uint32_t)(esp_timer_get_time()/1000),C_MUTED,C_TEXT,C_WARN);
+        }
         lv_screen_load(page_screen(s_page));   /* instant: a fade draws both pages over each other for 120 ms */
         if (s_refresh_timer) lv_timer_ready(s_refresh_timer);   /* fill the new page now, not up to 100 ms later */
         lvgl_port_unlock();

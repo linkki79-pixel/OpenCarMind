@@ -13,7 +13,7 @@ OpenCarMind turns a small ESP32-S3 display board and a Bluetooth OBD-II adapter 
 
 1. [What it is](#what)
 2. [What you need](#hardware)
-3. [The five pages](#pages)
+3. [The display pages](#pages)
 4. [The BOOT button](#button)
 5. [Themes](#themes)
 6. [Safe to turn off](#safe)
@@ -105,7 +105,7 @@ Only the LELink has been driven with this board. The other rows come from vendor
 
 <a id="pages"></a>
 
-## Five pages
+## Display pages
 
 Tap BOOT to turn the page. Every number carries its unit, every status colour comes with a word, and a value the car does not give shows as a dash, never as a made-up figure. The pictures are renders with example values, not photos.
 
@@ -141,7 +141,7 @@ Plain text about the link and the drive.
 
 *[Capture coming] Internals: no picture without a network name on it yet.*
 
-Twelve extra engine fields and up to eight custom PIDs. A custom PID is an extra value your car offers that you add yourself, in `custom_pids.csv` on the card.
+Twelve extra engine fields. The optional Custom readings page displays up to eight additional values defined in `custom_pids.csv` on the card.
 
 - **Timing:** ignition timing in °
 - **STFT, LTFT:** short and long fuel trims in %
@@ -180,6 +180,12 @@ The bottom line shows the connection and MIL status.
 - **Jobs:** each job (Car data, AI model and, with R.E.V, Learning) against its deadline. A green dot means it is on time.
 - **AI sees:** the model's call on the last 5 seconds, how sure it is, and a bar for each class: S (stopped), B (braking), A (accelerating) and C (cruising)
 - **AI estimates:** brake pressure, engine torque and fuel rate. An estimate in amber means the car gave no reading to check it against.
+
+### 6 · Custom readings (optional)
+
+When at least one custom PID is loaded, BOOT cycles through this sixth page after System and AI. All eight configured slots have space for their full name and value with unit; arbitrary unusually long strings may be abbreviated to fit. A failed strict read, non-finite value, disconnected link, or reading older than 15 s appears as a dash. The 15 s display limit does not change logging, polling or fuel-model eligibility. Zero remains a valid reading. The bottom line identifies the currently selected fuel source (ECU PID, ECU estimate, diesel fit, injection estimate or the legacy sources), or shows a dash if unavailable. The amber values of diesel custom profiles are estimates/candidate values, not certified measurements. The original five pages are unchanged in order; recent events remain below Internals. Known diesel fuel on Internals follows the fresh selected rate rather than a cached direct PID, and Details does not show the separate gasoline learner's lifetime or tank estimates as diesel values.
+
+The [optional BA/5176 dashboard profile](../../examples/crafter-ba5176.dashboard.custom_pids.example.csv) collects eight DPF and engine indicators: soot, ash, differential pressure, pre-DPF exhaust temperature, distance since regeneration, ECU fuel estimate, filtered absolute boost and rail peak estimate. It is display-only, not a learning-label source. Use one profile within the eight-slot limit, only after verifying ECU identity, adapter, transport and scales independently. It is not automatically installed. It does not infer a regeneration-active state, write to the vehicle, or add polling beyond the existing custom-PID configuration. See the [Crafter research notes](../CRAFTER_DPF.md).
 
 <a id="button"></a>
 

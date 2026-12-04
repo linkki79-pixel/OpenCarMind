@@ -39,3 +39,21 @@ uishot: uishot_bin
 	./uishot_bin --check --png $(UISHOT_OUT)
 
 uishot_lvgl: $(LVGL_OBJS)
+
+# Original 172x320 S3 display: same UI code, 64-bit host allocation pool.
+S3_UI_B = uishot/build/s3
+S3_UI_CFLAGS = $(subst lv_host_kconfig.h,lv_s3_host_kconfig.h,$(UI_CFLAGS))
+S3_LVGL_OBJS = $(patsubst $(LVGL_DIR)/src/%.c,$(S3_UI_B)/lvgl/%.o,$(LVGL_SRCS))
+
+$(S3_UI_B)/lvgl/%.o: $(LVGL_DIR)/src/%.c uishot/lv_s3_host_kconfig.h uishot/lv_host_kconfig.h
+	@mkdir -p $(dir $@)
+	@$(CC) $(S3_UI_CFLAGS) -w -c $< -o $@
+
+s3_custom_ui_bin: uishot/s3_custom_test.c ../../main/display.c ../../main/ui_custom_s3.c ../../main/ui_custom_s3.h ../../main/status.h ../../main/custom_pids.c $(wildcard uishot/s3_stubs/*.h uishot/s3_stubs/driver/*.h) $(S3_LVGL_OBJS)
+	$(CC) $(S3_UI_CFLAGS) -Iuishot/s3_stubs -I../../main -Wall -Wno-unused-function -Wno-unused-variable -o $@ \
+	    uishot/s3_custom_test.c ../../main/ui_custom_s3.c ../../main/econ.c ../../main/custom_pids.c \
+	    ../../main/power_state.c ../../main/fault_engine.c $(S3_LVGL_OBJS) -lm
+
+s3_custom_ui: s3_custom_ui_bin
+	mkdir -p $(UISHOT_OUT)
+	./s3_custom_ui_bin $(UISHOT_OUT)
