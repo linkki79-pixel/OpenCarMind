@@ -1027,6 +1027,7 @@ int main(void)
     test_diesel_store();
     test_diesel_cycle_gate();
     test_diesel_cycle_drive();
+    test_diesel_ba_poll_cadence();
     test_diesel_trip_barriers();
     test_diesel_cycle_stress();
     test_phys_maf_fault();

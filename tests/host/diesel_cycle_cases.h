@@ -219,6 +219,67 @@ static void test_diesel_cycle_drive(void)
            used,estimated,missing,ae/estimated);
 }
 
+/* BA/5176 static support list: 51 and 5E absent, but 04,05,0C,0D,49
+ * available. A manufacturer proxy/request pair is due only every fifth
+ * cycle in this synthetic schedule. That is a cadence fixture, not a
+ * claimed real adapter rate. The other cycles have only standard features. */
+static void test_diesel_ba_poll_cadence(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n=custom_pids_load("../../examples/crafter-ba5176.diesel-learning.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==3);if(n!=3)return;
+    const char *replies[]={"4100983B8019","412030000001","4140008A0000"};
+    const char *prefix[]={"4100","4120","4140"};
+    uint8_t mask[32]={0};
+    for(unsigned j=0;j<3;j++){
+        uint8_t b[4];int k=elm_reply_data(replies[j],prefix[j],6,b,sizeof b);
+        CHECK(k==4);if(k!=4)return;
+        for(unsigned i=0;i<32;i++)if((b[i/8]>>(7-i%8))&1u){
+            unsigned pid=32*j+1+i;mask[pid/8]|=(uint8_t)(1u<<(7-pid%8));
+        }
+    }
+#define SUP(pid) ((mask[(pid)/8]>>(7-(pid)%8))&1u)
+    CHECK(SUP(4)&&SUP(5)&&SUP(12)&&SUP(13)&&SUP(0x49)&&!SUP(0x51)&&!SUP(0x5E));
+    rev_diesel_identity_t id;
+    rev_diesel_identity_init(&id,custom_pid_diesel_profile(pids,n),SUP(0x51));
+    CHECK(rev_diesel_identity_active(&id)&&rev_diesel_identity_suppressed(&id));
+    static rev_diesel_t m;
+    rev_diesel_init(&m);
+    unsigned direct=0,fit=0,missing=0;
+    for(unsigned j=0;j<140;j++){
+        bool due=j%5==0;
+        diesel_cycle_t c;
+        if(due)c=replay_proxy(pids,j*3000,80,2000,1400,700,false);
+        else{
+            c=replay_standard(j*3000,80,0,true,"NO DATA",7);
+            c.rate=(diesel_read_t){0}; /* unsupported, not an actual query */
+        }
+        c.active=rev_diesel_identity_active(&id);c.pid_supported=SUP(0x5E);
+        unsigned labels=m.labels;fuel_src_t src;float rate=replay_pick(&m,&c,&src);
+        if(due){CHECK(src==FUEL_DIESEL_ECU&&rate>0&&m.labels==labels+1);direct++;}
+        else if(j>=(REV_DIESEL_TRAIN+REV_DIESEL_CHECK-1)*5){
+            CHECK(src==FUEL_DIESEL_LEARNED&&fabsf(rate-7)<0.11f&&m.labels==labels);
+            fit+=src==FUEL_DIESEL_LEARNED;
+        }else{CHECK(src==FUEL_NONE&&m.labels==labels);missing+=src==FUEL_NONE;}
+    }
+    CHECK(direct==28&&fit==20&&missing==92&&m.labels==28&&rev_diesel_ready_cells(&m)==1);
+    /* Preserve the alternative injection-only path on a car lacking load/pedal.
+       Separate feature keys, no double training or invented features. */
+    rev_diesel_init(&m);
+    for(unsigned j=0;j<24;j++){
+        diesel_cycle_t c=replay_proxy(pids,j*3000,80,2000,1400,700,false);
+        c.load.state=c.pedal.state=DIESEL_UNREAD;
+        fuel_src_t src;CHECK(replay_pick(&m,&c,&src)>0&&src==FUEL_DIESEL_ECU);
+    }
+    diesel_cycle_t c=replay_proxy(pids,72000,80,2000,1400,700,true);
+    c.load.state=c.pedal.state=DIESEL_UNREAD;
+    fuel_src_t src;CHECK(replay_pick(&m,&c,&src)>0&&src==FUEL_DIESEL_LEARNED);
+    c.request.state=DIESEL_UNREAD;
+    CHECK(replay_pick(&m,&c,&src)<0&&src==FUEL_NONE);
+    printf("synthetic BA cadence: %u proxy, %u fit, %u pre-validation missing rows\n",direct,fit,missing);
+#undef SUP
+}
+
 static void test_diesel_trip_barriers(void)
 {
     diesel_trip_sample_t p={0};

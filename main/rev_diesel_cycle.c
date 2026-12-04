@@ -78,14 +78,15 @@ void rev_diesel_cycle(rev_diesel_t *m,const diesel_cycle_t *c,econ_in_t *in)
        !rev_diesel_read_fresh(&c->coolant,now,10000)||
        !(c->coolant.value>=60&&c->coolant.value<=120))return;
     rev_diesel_input_t f;
-    if(rev_diesel_read_fresh(&c->request,now,2000)){
-        f=(rev_diesel_input_t){REV_DIESEL_FEATURE_INJECTION_REQUEST,c->rpm.value,c->request.value,0};
-    }else{
-        /* A failed request is not a license to reinterpret its bytes.
-           Separate standard-feature cells are permitted if independently fresh. */
-        if(!rev_diesel_read_fresh(&c->load,now,2000)||!rev_diesel_read_fresh(&c->pedal,now,2000))return;
+    /* Train on features available between the slower manufacturer queries,
+       not only on the request read alongside the label. Use the same
+       preference for prediction, and never count one label twice.
+       Request-only cells remain a distinct feature family. */
+    if(rev_diesel_read_fresh(&c->load,now,2000)&&rev_diesel_read_fresh(&c->pedal,now,2000)){
         f=(rev_diesel_input_t){REV_DIESEL_FEATURE_STANDARD,c->rpm.value,c->load.value,c->pedal.value};
-    }
+    }else if(rev_diesel_read_fresh(&c->request,now,2000)){
+        f=(rev_diesel_input_t){REV_DIESEL_FEATURE_INJECTION_REQUEST,c->rpm.value,c->request.value,0};
+    }else return;
     if(primary_ok){
         if(!bad)rev_diesel_observe(m,&f,c->pid_supported?REV_DIESEL_LABEL_PID:REV_DIESEL_LABEL_ECU_PROXY,primary->value,now);
     }else if(!bad&&!direct&&!proxy){
