@@ -49,8 +49,27 @@ ENGINE_RPM = Field("engine_average_rpm", 1,105,480,0,Fraction(1),"rpm")
 INJECTION_REQUEST = Field("injection_quantity_request", 0x27,70,370,0,Fraction(1,100),"mg/cyc")
 ECU_FUEL = Field("ecu_calculated_fuel_rate", 0x23,20,510,0,Fraction(1,100),"L/h")
 
+MAIN_INJ_ANGLE = Field("main_injection_desired_angle", 27,31,769,128,Fraction(3,128),"deg_crank",True)
+MAIN_INJ_ET = Field("main_injection_energization_time", 22,10,1000,0,Fraction(1),"us")
+RAIL_PEAK = Field("rail_pressure_peak", 100,69,147,0,Fraction(1,10),"bar")
+RAIL_TARGET = Field("rail_pressure_target", 100,69,147,0,Fraction(1,10),"bar")
+DRIVER_TORQUE = Field("driver_internal_torque_request",52,122,410,50,Fraction(1,10),"Nm",True)
+PROTECTION_TORQUE = Field("engine_protection_torque_limit",52,122,410,50,Fraction(1,10),"Nm",True)
+SMOKE_TORQUE = Field("smoke_internal_torque_limit",52,122,410,50,Fraction(1,10),"Nm",True)
+INTERNAL_TORQUE = Field("modeled_internal_torque",52,122,410,50,Fraction(1,10),"Nm",True)
+BOOST_TARGET = Field("boost_pressure_target",18,255,980,0,Fraction(1),"hPa")
+BOOST_FILTERED = Field("filtered_boost_pressure",18,255,980,0,Fraction(1),"hPa")
+BOOST_CONTROL = Field("boost_control_ratio",23,101,255,0,Fraction(1,100),"%")
+AMBIENT_PRESSURE = Field("ambient_pressure",18,255,980,0,Fraction(1),"hPa")
+INTAKE_PRESSURE = Field("filtered_intake_pressure",18,255,980,0,Fraction(1),"hPa")
+
 GROUPS = {1: {1: ENGINE_RPM, 2: INJECTION_REQUEST},
-          15: {1: ENGINE_RPM, 3: ECU_FUEL},
+          4: {1: ENGINE_RPM,2: MAIN_INJ_ANGLE,3: MAIN_INJ_ET,4: RAIL_PEAK,6: INJECTION_REQUEST},
+          8: {1: ENGINE_RPM,2: DRIVER_TORQUE,3: PROTECTION_TORQUE,4: SMOKE_TORQUE},
+          11: {1: ENGINE_RPM,2: BOOST_TARGET,3: BOOST_FILTERED,4: BOOST_CONTROL},
+          15: {1: ENGINE_RPM,2: INTERNAL_TORQUE,3: ECU_FUEL,4: DRIVER_TORQUE},
+          22: {1: ENGINE_RPM,2: RAIL_TARGET,3: RAIL_PEAK},
+          24: {1: ENGINE_RPM,2: AMBIENT_PRESSURE,3: INTAKE_PRESSURE,4: BOOST_FILTERED},
           67: {1: PRE_TURBO, 2: PRE_DPF_MODEL, 3: PRESSURE, 4: PRESSURE_OFFSET, 6: INJECTION_REQUEST},
           68: {1: SOOT, 2: ASH, 3: ASH_LEARNED},
           69: dict(enumerate(EGT_BYTES,1)),
@@ -63,7 +82,12 @@ GROUPS = {1: {1: ENGINE_RPM, 2: INJECTION_REQUEST},
 # None denotes the exact unavailable cell 25 00 00.
 REPLY_LAYOUT = {
     1: ((1,105),(0x27,70),(0x64,69),(5,9),(0x31,200),(0x12,255),(0x12,255),(0x21,255)),
-    15: ((1,105),(0x34,122),(0x23,20),(0x34,122),None,None,None,None),
+    4: ((1,105),(27,31),(22,10),(100,69),(8,10),(39,70),None,(5,9)),
+    8: ((1,105),(52,122),(52,122),(52,122),None,None,None,None),
+    11: ((1,105),(18,255),(18,255),(23,101),None,None,None,None),
+    15: ((1,105),(52,122),(35,20),(52,122),None,None,None,None),
+    22: ((1,105),(100,69),(100,69),(23,101),None,None,None,None),
+    24: ((1,105),(18,255),(18,255),(18,255),(16,2),(16,31),None,None),
     67: ((0x05, 0x3C), (0x05, 0x3C), (0x71, 0xFF), (0x71, 0xFF),
          (0x01, 0x69), (0x27, 0x46), (0x07, 0x64), (0x05, 0x09)),
     68: ((0x17, 0x65), (0x08, 0x0A), (0x17, 0x65), None, None, None, None, None),

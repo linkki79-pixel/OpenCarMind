@@ -1,0 +1,13 @@
+# EXPERIMENTAL, BA/5176 only, NOT vehicle-validated or automatically loaded.
+# Internal torque is NOT gearbox-input torque; rail peak is NOT a mean pressure.
+# Main injection angle is desired signed crank angle; BTDC sign convention not established.
+# Pressure values are candidate absolute readings, not gauge boost. Preserve existing config.
+ModePID,Description,Min,Max,Units,Formula,Header,DieselCylinders,ReplyBytes,ReplyPattern,ReplyHeader
+210F,Inner trq est,-122,500,Nm,(F-50)*1000/410,7E0,,26,0169??347A++2314??347A??250000250000250000250000,7E8
+210F,Driver trq est,-122,500,Nm,(L-50)*1000/410,7E0,,26,0169??347A??2314??347A++250000250000250000250000,7E8
+210B,Boost target,0,2602,hPa,(F+0.5)*10000/980,7E0,,26,0169??12FF**12FF??1765??250000250000250000250000,7E8
+210B,Boost filtered,0,2602,hPa,(I+0.5)*10000/980,7E0,,26,0169??12FF??12FF**1765??250000250000250000250000,7E8
+2116,Rail target,0,1735,bar,(F+0.5)*1000/147,7E0,,26,0169??6445**6445??1765??250000250000250000250000,7E8
+2116,Rail peak est,0,1735,bar,(I+0.5)*1000/147,7E0,,26,0169??6445??6445**1765??250000250000250000250000,7E8
+2104,Main angle est,-40,40,deg,(F-128)*10000*3/769/128,7E0,,26,0169??1B1F++160A??6445??080A??2746??2500000509??,7E8
+2104,Main energ us,0,2550,us,(I+0.5)*10,7E0,,26,0169??1B1F??160A**6445??080A??2746??2500000509??,7E8

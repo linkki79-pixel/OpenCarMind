@@ -37,8 +37,11 @@ class EngineSimulationTest(unittest.TestCase):
         g1=groups.decode_response(bytes.fromhex("2101"),sim.simulate(1,2000,1000,361))
         self.assertEqual(g1["cells"][1]["name"],"injection_quantity_request")
         g15=groups.decode_response(bytes.fromhex("210F"),sim.simulate(15,2000,1000,361))
-        self.assertEqual(g15["cells"][1]["status"],"unmapped")
-        self.assertEqual(g15["cells"][3]["status"],"unmapped")
+        self.assertEqual(g15["cells"][1]["name"],"modeled_internal_torque")
+        self.assertEqual(g15["cells"][3]["name"],"driver_internal_torque_request")
+        # These cells are synthetic zero codes, not torque measurements.
+        self.assertTrue(g15["cells"][1]["lower_clipped"])
+        self.assertIsNone(g15["cells"][1]["minimum"])
         self.assertEqual((g15["cells"][2]["minimum"],g15["cells"][2]["maximum"]),(3.53,3.72))
 
     def test_same_source_all_representable_fuel(self):

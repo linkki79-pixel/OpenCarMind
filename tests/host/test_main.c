@@ -481,6 +481,50 @@ static void test_crafter_engine_sim(void)
     CHECK(elm_filtered_read(filter_tx,filter_active,"7E8","210F",reply,sizeof reply,100,&len)==ELM_FILTER_REINIT);
 }
 
+static void test_crafter_engine_load_profile(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n=custom_pids_load("../../examples/crafter-ba5176.engine-load.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==8);
+    if(n!=8)return;
+    const uint8_t raw[4][24]={
+        {1,105,96,52,122,132,35,20,18,52,122,152,37,0,0,37,0,0,37,0,0,37,0,0},
+        {1,105,96,18,255,180,18,255,176,23,101,140,37,0,0,37,0,0,37,0,0,37,0,0},
+        {1,105,96,100,69,147,100,69,150,23,101,140,37,0,0,37,0,0,37,0,0,37,0,0},
+        {1,105,96,27,31,150,22,10,75,100,69,150,8,10,0,39,70,37,37,0,0,5,9,180}
+    };
+    const char *cmds[]={"210F","210B","2116","2104"};
+    const unsigned indices[]={5,11,5,8,5,8,5,8};
+    for(size_t j=0;j<n;j++){
+        CHECK(pids[j].reply_bytes==26 && !pids[j].diesel_cylinders && !pids[j].reply_capture);
+        CHECK(custom_pid_query_mask(pids,n,j)==(3u<<(2*(j/2))));
+        CHECK(!strcmp(pids[j].cmd,cmds[j/2]));
+        CHECK(!strcmp(pids[j].header,"7E0") && !strcmp(pids[j].reply_header,"7E8"));
+        uint8_t body[24];memcpy(body,raw[j/2],24);
+        for(unsigned code=0;code<256;code++){
+            body[indices[j]]=(uint8_t)code;
+            float v=0,expected=0;
+            bool signed_field=j<2 || j==6;
+            bool valid=code!=255 && (!signed_field || code!=0);
+            bool ok=custom_pid_decode(&pids[j],body,24,&v);
+            CHECK(ok==valid);
+            if(!ok)continue;
+            if(j<2)expected=((float)code-50)*1000/410;
+            else if(j<4)expected=((float)code+0.5f)*10000/980;
+            else if(j<6)expected=((float)code+0.5f)*1000/147;
+            else if(j==6)expected=((float)code-128)*10000*3/769/128;
+            else expected=((float)code+0.5f)*10;
+            CHECK(fabsf(v-expected)<0.002f);
+        }
+        memcpy(body,raw[j/2],24);
+        body[0]^=1; /* wrong signature even in an unselected cell */
+        float v;
+        CHECK(!custom_pid_decode(&pids[j],body,24,&v));
+        CHECK(!custom_pid_decode(&pids[j],body,23,&v));
+    }
+    CHECK(custom_pid_injection_index(pids,n)==-1);
+}
+
 static void test_dtc_decode(void)
 {
     const uint8_t raw[] = {0x03, 0x00, 0x01, 0x71, 0x42, 0x02, 0xC1, 0x23, 0x00, 0x00};
@@ -1059,6 +1103,7 @@ int main(void)
     test_crafter_thermal_profile();
     test_crafter_capture_profile();
     test_crafter_engine_sim();
+    test_crafter_engine_load_profile();
     test_dtc_decode();
     test_fault_engine();
     test_ecu_select();

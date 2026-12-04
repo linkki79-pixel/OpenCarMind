@@ -60,7 +60,7 @@ Static analysis of the original ECU group tables, matching measurement metadata 
 
 Group 15.3 points to the exact same ECU variable used by CAN 0x608. Both encodings are modeled separately. The diagnostic field is a single code with 0.196078... L/h steps, whereas the valid CAN encoding retains the internal 0.01 L/h candidate resolution. Generic VAG tables describe format 23 as A*B/100 L/h and 27 as A*B/256 mg/stroke ([PyVCDS formula table](https://github.com/baconwaifu/PyVCDS/blob/master/vw.py)); these conventional display approximations differ slightly from the traced BA integer encoders. The offline decoder uses the latter with the reference metadata scale, not a generic table copied into the Crafter profile. The raw zero code is a quantization bin, not proof of exactly zero fuel or engine speed. Upper clipping leaves the upper bound unknown.
 
-Group 1.2 is the InjCtl_qSetUnBal injection request, not an independently measured sum of all delivered injections. Its value is copied into the fuel-calculation input. Do not configure it as the optional total injection fuel-estimation input. Group 15.2 and 15.4 have different sources and format 34; their precise physical interpretation is intentionally left unmapped rather than borrowing a generic group-15 description. No torque/gearbox mappings have been added in this step.
+Group 1.2 is the InjCtl_qSetUnBal injection request, not an independently measured sum of all delivered injections. Its value is copied into the fuel-calculation input. Do not configure it as the optional total injection fuel-estimation input. Subsequent static tracing identifies group 15.2 as FMTC_trqInr (modeled internal torque) and 15.4 as AccPed_trqInrDesSig (driver internal-torque request), not the gearbox-input torque. See the engine-load section below. The initial fuel-group work did not infer torque mappings from generic VAG group descriptions.
 
 The separate [engine profile](../examples/crafter-ba5176.engine.custom_pids.example.csv) uses three existing custom slots (two distinct grouped read requests) for candidate display values. It verifies all eight cell signatures and rejects upper-clipped selected values. The scalar formulas use bin centres and are coarse estimates; ordinary OBD speed and fuel sources are unchanged. No profile is automatically loaded or used as a model-training label. The remaining five display slots may be filled with individually verified, compatible rows. Preserve the existing configuration and independently check the ECU identity and measurements before enabling.
 
@@ -75,3 +75,39 @@ python3 tools/crafter_engine_sim.py --rpm 2000 --injection-cmg 1000 --fuel-clph 
 Inputs are explicit synthetic values (centi-mg/cycle, centi-L/h), not a physical engine model. The simulator encodes known group 1 and 15 fields with the traced integer encoder and fills other populated fields with synthetic zero bytes. It emits complete application replies and ELM numbered segments, plus an offline decode and a same-source diagnostic/CAN encoding check. The latter requires a coincident raw sample and tests exact representability, not physical accuracy. The CAN signal and diagnostic value are not independent reference measurements. The host C tests exercise the production filter transaction helper, strict framing parser and configured formula/pattern decoding with synthetic normal, idle, fuel-cut and loaded cases, as well as wrong group/scale, clipping, truncated reply, negative reply, timeout and filter-restoration failure. This does not emulate BLE timing, adapter firmware, the full ESP32 task or actual CAN electrical behavior.
 
 All nonnegative signed-16-bit fuel input codes (32768) are checked for consistency of the diagnostic and CAN integer encodings, excluding saturation from exact comparisons. Independent physical data remain required for calibration/learning. No hardware connection, transmission or firmware installation is necessary for these host tests.
+
+## Engine load, pressure and injection timing
+
+A subsequent static audit verifies 16 field correspondences using original BA/5176 code writers, unique 25-instruction local matches in the 383309 comparison images, physical reference metadata, and both BA calibration pages. The diagnostic encoder reads signed 16-bit cells and uses truncation toward zero, offset and clipping to a single byte. The following units are reference-backed candidates; no independent vehicle calibration has been performed.
+
+| Group.cell (decimal) | Reference variable | Candidate interpretation | Format / parameter | Nominal step |
+| --- | --- | --- | --- | --- |
+| 4.2 | InjCrv_phiMI1Des | Main injection desired signed crank angle | 1B 1F | 0.30478 deg |
+| 4.3 | InjCrv_tiMI1ET | Main injection electrical energization time | 16 0A | 10 us |
+| 4.4, 22.3 | RailCD_pPeak | Rail pressure peak, not mean pressure | 64 45 | 6.80272 bar |
+| 8.2, 15.4 | AccPed_trqInrDesSig | Driver internal torque request | 34 7A | 2.43902 Nm |
+| 8.3 | EngPrt_trqLim | Engine protection torque limit | 34 7A | 2.43902 Nm |
+| 8.4 | FMTC_trqInrLimSmk | Smoke-related internal torque limit | 34 7A | 2.43902 Nm |
+| 11.2 | PCR_pBDes | Boost pressure target | 12 FF | 10.20408 hPa |
+| 11.3, 24.4 | BPSCD_pFltVal | Filtered boost pressure | 12 FF | 10.20408 hPa |
+| 11.4 | PCR_rBPACD | Boost-control ratio, not measured actuator position | 17 65 | 0.39216 percentage points |
+| 15.2 | FMTC_trqInr | Modeled internal torque | 34 7A | 2.43902 Nm |
+| 22.2 | Rail_pSetPoint | Rail pressure target | 64 45 | 6.80272 bar |
+| 24.2 | APSCD_pVal | Ambient pressure | 12 FF | 10.20408 hPa |
+| 24.3 | IPSCD_pFltVal | Filtered intake pressure | 12 FF | 10.20408 hPa |
+
+Groups 4, 8, 11, 15, 22 and 24 have their full eight-cell response signatures checked in the offline decoder. Pressure fields are candidate absolute readings; subtract independently verified ambient pressure when calculating gauge boost, not a constant guessed from atmospheric conditions. Rail pressure is converted from the reference scale of 100 hPa per internal count to 0.1 bar per count. The angle factor is 3/128 degree per raw count; its sign/reference relative to TDC remains unverified. It is not a measured start of combustion or proof of actual hydraulic injection timing. The electrical energization interval is not a measured injection duration or fuel mass. No timing/pressure setpoints have been modified.
+
+The separate [engine-load profile](../examples/crafter-ba5176.engine-load.custom_pids.example.csv) uses eight display slots with four distinct ordinary read-only requests (15, 11, 22, 4). Signed estimates use the nominal code value relative to its offset (truncation-toward-zero quantization), and nonnegative fields use bin-centre estimates. Signed clipping endpoints and positive upper clipping are rejected. The offline decoder gives candidate intervals instead of false precision. Existing profiles are retained and no profile is automatically loaded.
+
+## Apparent drivetrain-input power and fuel efficiency
+
+The homologous reference writer and measurement metadata for BA CAN 0x312 D0-D1 identify its static torque source as CoDT_trqGbx (gearbox-related torque, internal scale 0.1 Nm/raw). This is separate from the FMTC_trqInr internal torque variable: the traced calculation includes correction terms and a subtraction before the CAN encoding. It is an ECU-model output, not measured dynamometer torque. The existing passive CAN decoder is unchanged.
+
+The offline tool crafter_efficiency.py uses the existing replay CSV. It computes candidate power from static torque and RPM, and an apparent specific fuel consumption/energy ratio using candidate ECU fuel rate. Both density (kg/L) and lower heating value (MJ/kg), as well as a freshness limit and minimum positive power, must be supplied explicitly. Example with illustrative fuel properties, not measured properties of this vehicle:
+
+~~~sh
+python3 tools/crafter_efficiency.py decoded.csv --max-age-s 0.1 --density-kg-l 0.832 --lhv-mj-kg 42.6 --min-power-kw 1
+~~~
+
+For each 608 fuel observation, only preceding RPM and torque observations within the stated age are considered. Invalid readings are barriers. A signed power candidate may be reported for negative torque; apparent fuel-per-kWh and energy ratio are only reported for sufficient positive power and positive fuel with a valid BA layout. Power is torque * RPM * 2*pi / 60000 in kW. Fuel energy rate is volume rate * density * LHV / 3.6 in kW, and apparent g/kWh is mass flow in g/h divided by candidate kW. An energy ratio above one is rejected, not clamped. These are sample-wise estimates, not integrated trip efficiency, calibrated brake-specific fuel consumption, wheel power or measured engine efficiency. The same ECU model supplies both torque and fuel, so agreement is not independent evidence. The software does not train a model or modify any control parameter. Causal alignment and all invalid paths are exercised with synthetic captures, including C replay through the Python calculation.
