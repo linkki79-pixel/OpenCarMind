@@ -1,0 +1,9 @@
+time_s,drive_start_s,drive_end_s,engine_rpm,input_rpm,actual_gear,target_gear,clutch_state,shift_state,hyd_start_s,hyd_end_s,pump_state,pressure_bar
+0,0,0,1800,1800,2,2,closed,steady,0,0,off,44
+1,1,1,1800,1000,2,3,slipping,shifting,1,1,off,40
+2,2,2,1800,1650,3,3,closed,steady,2,2,on,39
+3,3,3,1800,1650,3,3,closed,steady,3,3,on,47
+4,4,4,1800,1650,3,3,closed,steady,4,4,on,55
+5,5,5,1800,1650,3,3,closed,steady,5,5,off,54
+6,6,6,1800,1650,3,3,closed,steady,6,6,off,50
+7,7,7,1800,1800,3,3,closed,steady,7,7,off,46
