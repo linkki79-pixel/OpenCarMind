@@ -87,6 +87,79 @@ class ShiftReviewTest(unittest.TestCase):
                           "--max-age-s","0.1","--max-gap-s","0.15"],capture_output=True,text=True,check=True)
         self.assertEqual(json.loads(p.stdout),result)
 
+    @staticmethod
+    def pairs(states):
+        frames=[]
+        for i,(target,actual) in enumerate(states):
+            gear=target<<4|actual
+            t=i*.04
+            frames.extend([(t,"218",request(0x2af0,gear,0x42)),
+                           (t+.01,"418",bytes((0,0,130,0x20,gear,0,0,0)).hex())])
+        return frames
+
+    def episodes(self,frames):
+        _,rows=self.replay(frames)
+        return review.analyze([(float(x["time_s"]),x,"test") for x in rows],
+                              .025,.1)["paired_gear_episodes"]
+
+    def test_corroborated_transition_requires_two_settled_pairs(self):
+        frames=self.pairs([(2,2),(2,2),(3,2),(3,0),(3,3),(3,3)])
+        r=self.episodes(frames)
+        self.assertEqual(r["counts"]["agreed_pairs"],6)
+        self.assertIsNone(r["physical_shift_count"])
+        e,=r["episodes"]
+        self.assertEqual((e["from_raw"],e["target_raw"]),(2,3))
+        self.assertEqual(e["divergent_pairs"],2)
+        self.assertEqual(e["matched_pairs"],4)
+        self.assertEqual(e["end_reason"],"repeated_target_agreement")
+        self.assertAlmostEqual(e["observed_divergence_to_agreement_s"],.08)
+        self.assertAlmostEqual(e["observed_span_s"],.12)
+        self.assertEqual(e["clutch_ecu_state_counts"],{"01":4})
+        self.assertEqual(e["shift_bit_218_pairs"],4)
+        self.assertIsNone(e["physical_shift_completed"])
+        # One target match does not establish repeated agreement.
+        e,=self.episodes(frames[:-2])["episodes"]
+        self.assertEqual(e["end_reason"],"capture_ended")
+        self.assertIsNone(e["confirmed_agreement_s"])
+        self.assertEqual(self.episodes(self.pairs([(2,2),(3,2),(3,3),(3,3)]))["episodes"],[])
+        self.assertEqual(self.episodes(self.pairs([(2,2),(2,2),(3,3),(3,3)]))["episodes"],[])
+
+    def test_continuity_failures_never_complete_episode(self):
+        prefix=self.pairs([(2,2),(2,2),(3,2)])
+        endings={
+            "source_disagreement":[(.12,"218",request(0x2af0,0x33)),
+                (.13,"418","0000822032000000")],
+            "duplicate_source_time":[(.09,"418","0000822032000000")],
+            "unpaired_replaced":[(.12,"218",request(0x2af0,0x32)),
+                (.125,"218",request(0x2af0,0x33))],
+            "unmapped_gear":[(.12,"218",request(0x2af0,0xff))],
+            "source_gap":[(.25,"218",request(0x2af0,0x33))],
+            "stale_pair":[(.12,"218",request(0x2af0,0x33)),
+                (.15,"418","0000822033000000")],
+        }
+        for reason,tail in endings.items():
+            with self.subTest(reason=reason):
+                e,=self.episodes(prefix+tail)["episodes"]
+                self.assertEqual(e["end_reason"],reason)
+                self.assertIsNone(e["confirmed_agreement_s"])
+        for states,reason in (
+            ([(2,2),(2,2),(3,2),(4,2)],"target_changed"),
+            ([(2,2),(2,2),(3,2),(3,4)],"unexpected_actual"),
+            ([(2,2),(2,2),(3,2),(3,3),(3,2)],"agreement_lost"),
+        ):
+            e,=self.episodes(self.pairs(states))["episodes"]
+            self.assertEqual(e["end_reason"],reason)
+            self.assertIsNone(e["confirmed_agreement_s"])
+
+    def test_sequential_episodes_and_missing_source(self):
+        states=[(2,2),(2,2),(3,2),(3,3),(3,3),(4,3),(4,4),(4,4)]
+        frames=self.pairs(states)
+        r=self.episodes(frames)
+        self.assertEqual([(e["from_raw"],e["target_raw"]) for e in r["episodes"]],
+                         [(2,3),(3,4)])
+        self.assertEqual(r["counts"]["repeated_target_agreement"],2)
+        self.assertEqual(self.episodes([x for x in frames if x[1]=="218"])["episodes"],[])
+
     def test_invalid_fields_and_limits(self):
         _,rows=self.replay([(0,"218",request(0x2af0)),(0.01,"418","0000822032000000")])
         with self.assertRaises(ValueError):

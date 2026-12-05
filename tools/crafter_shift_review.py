@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from crafter_can_validate import read_rows
+from crafter_shift_episodes import ShiftEpisodes
 
 COLUMNS=("time_s","can_id","data_hex","egs_request_state","egs_toggle",
          "egs_parity_ok","egs_ack_bit","egs_enable_bit","target_gear_raw",
@@ -33,6 +34,7 @@ def parse_uint(value,maximum,where,base=10):
 def analyze(rows,max_age,max_gap):
     if not all(math.isfinite(x) and x>0 for x in (max_age,max_gap)):
         raise ValueError("time limits must be finite and positive")
+    episode_review=ShiftEpisodes(max_age,max_gap)
     counts=collections.Counter()
     req=collections.Counter()
     clutch=collections.Counter()
@@ -117,6 +119,7 @@ def analyze(rows,max_age,max_gap):
                 elif toggle!=last_toggle[1]:toggle_changes+=1
             last_toggle=(t,toggle)
             last_request=(t,state) if state in ("min","max") else None
+        episode_review.feed(t,cid,target,actual,shift,mask if cid=="218" else None)
         # A noncandidate gear code or excessive gap breaks continuity.
         if actual not in GEARS:
             last_gear.pop(cid,None)
@@ -150,7 +153,8 @@ def analyze(rows,max_age,max_gap):
                                              "minimum_c":temp_min,"maximum_c":temp_max},
             "first_shift_frame_time_s":first_time,
             "toggle_changes_within_gap":toggle_changes,"toggle_gap_count":toggle_gaps,
-            "gear_code_changes":changes,"max_age_s":max_age,"max_gap_s":max_gap}
+            "gear_code_changes":changes,"max_age_s":max_age,"max_gap_s":max_gap,
+            "paired_gear_episodes":episode_review.finish()}
 
 
 def main():

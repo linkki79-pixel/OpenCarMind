@@ -98,15 +98,35 @@ class ReportTest(unittest.TestCase):
         self.assertFalse(info["vehicle_validated"])
         self.assertEqual(info["frame_counts"],{"218":2,"212":1,"418":3})
         self.assertEqual(info["gear_code_change_count"],2)
+        self.assertEqual(info["paired_gear_episode_count"],0)
+        self.assertIsNone(info["physical_shift_count"])
         self.assertEqual(info["gearbox_temperature_candidate"],
                          {"source":"418","samples":2,"unavailable":1,"minimum_c":80,"maximum_c":81})
         self.assertEqual(infos[1]["shiftmatic"]["status"],"missing")
         page=(self.out/"s000001.html").read_text()
         self.assertIn("clock is not aligned",page)
         self.assertIn("Observed gear-code changes",page)
+        self.assertIn("Paired gear observation episodes",page)
         self.assertIn("<td>0.040</td>",page)
         self.assertNotIn("100.040</td>",page)
         self.assertNotIn("https://",page)
+        # A separate synthetic capture has a strictly paired observed
+        # episode. Its start is relative, not the absolute capture clock.
+        from test_crafter_shift_review import ShiftReviewTest
+        paired=ShiftReviewTest.pairs([(2,2),(2,2),(3,2),(3,0),(3,3),(3,3)])
+        paired.append((.22,"212","07D02AF00C8067D0"))
+        capture="".join(f"({100+t:.6f}) can0 {cid}#{data}\n" for t,cid,data in paired)
+        paired_replay=subprocess.run([str(exe),"can0"],input=capture,text=True,
+                                     capture_output=True,check=True)
+        path.write_text(paired_replay.stdout)
+        info=ocm_report.build(self.sessions,self.out,(.025,.1))[0]["shiftmatic"]
+        self.assertEqual(info["paired_gear_episode_count"],1)
+        self.assertEqual(info["paired_gear_episode_counts"]["repeated_target_agreement"],1)
+        self.assertIsNone(info["physical_shift_count"])
+        page=(self.out/"s000001.html").read_text()
+        self.assertIn("repeated_target_agreement",page)
+        self.assertIn("<td>0.090</td><td>2</td><td>3</td>",page)
+        self.assertNotIn("<td>100.090</td>",page)
         # A partial capture must not be presented as complete.
         lines=replay.stdout.splitlines()
         path.write_text("\n".join([lines[0],lines[1]])+"\n")

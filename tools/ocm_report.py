@@ -141,7 +141,10 @@ def shiftmatic_appendix(path, max_age, max_gap):
               "max_age_s": max_age, "max_gap_s": max_gap,
               "frame_counts": counts, "gear_pair_comparison": r["gear_pair_comparison"],
               "gear_code_change_count": len(r["gear_code_changes"]),
-              "gearbox_temperature_candidate": r["gearbox_temperature_candidate"]}
+              "gearbox_temperature_candidate": r["gearbox_temperature_candidate"],
+              "paired_gear_episode_count": len(r["paired_gear_episodes"]["episodes"]),
+              "paired_gear_episode_counts": r["paired_gear_episodes"]["counts"],
+              "physical_shift_count": None}
     section = ("<h2>Shiftmatic evidence (offline)</h2>"
                "<p>Experimental static candidates, not a verified gear indication. "
                "The separate replay is associated by its filename only; its clock is not aligned "
@@ -173,6 +176,21 @@ def shiftmatic_appendix(path, max_age, max_gap):
         (f"{e['time_s']-r['first_shift_frame_time_s']:.3f}",e["source"],
          e["from_candidate"],e["to_candidate"],int(e["shift_bit_candidate"]))
         for e in changes[:100]])
+    section += "<h3>Paired gear observation episodes</h3>"
+    section += ("<p>Two settled agreeing pairs establish the observed origin. "
+                "A target change and repeated target agreement are code evidence, "
+                "not proof of physical shift completion. Gaps, duplicates, skipped pairs, "
+                "unmapped codes and source disagreement break continuity.</p>")
+    episode=r["paired_gear_episodes"]
+    section += table(("Observation","Count"),sorted(episode["counts"].items()))
+    section += table(("Start replay s","From code","Target code","Divergent pairs",
+                      "First target agreement s after start","Observed span s","End reason"),
+                     ((f'{e["first_divergent_pair_s"]-r["first_shift_frame_time_s"]:.3f}',
+                       e["from_raw"],e["target_raw"],e["divergent_pairs"],
+                       "--" if e["observed_divergence_to_agreement_s"] is None else
+                       f'{e["observed_divergence_to_agreement_s"]:.3f}',
+                       f'{e["observed_span_s"]:.3f}',e["end_reason"])
+                      for e in episode["episodes"][:100]))
     section += "<h3>Clutch and torque evidence</h3>"
     section += table(("Raw clutch ECU state","Frames"), sorted(r["clutch_ecu_state_counts"].items()))
     section += table(("Torque request state","Frames"), sorted(r["request_states"].items()))
