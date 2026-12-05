@@ -250,7 +250,7 @@ def dpf_timeline_svg(timeline,first,ended):
     return "".join(out)
 
 
-def dpf_appendix(path,rows,csv_hash,max_window,max_gap):
+def dpf_appendix(path,rows,csv_hash,max_window,max_gap,fuel_review=False):
     """Review only an explicitly selected, independently identified BA/5176 session."""
     from crafter_capture_review import GROUPS, load_capture, review, uint
     raw,meta_path=path.with_suffix(".raw"),path.with_suffix(".json")
@@ -267,7 +267,7 @@ def dpf_appendix(path,rows,csv_hash,max_window,max_gap):
         if any(a>b for a,b in zip(times,times[1:])):
             raise ValueError("reversed drive timestamps")
         first,last=times[0],times[-1]
-        meta,records,hashes=load_capture(raw,meta_path,(first,last,len(rows)))
+        meta,records,hashes=load_capture(raw,meta_path,(first,last,len(rows)),include_fuel=fuel_review)
         ended=meta["ended_uptime_ms"]
         result=review(records,max_window,max_gap,include_timeline=True)
         if csv_hash!=hashlib.sha256(path.read_bytes()).hexdigest():
@@ -327,6 +327,21 @@ def dpf_appendix(path,rows,csv_hash,max_window,max_gap):
                             ("Counter-reset observations",e["counter_reset_counts"]),
                             ("Continuity barriers",e["continuity_barriers"])):
         section+=f"<h3>{heading}</h3>"+table(("Observation","Count"),sorted(counts.items()))
+    if fuel_review:
+        from crafter_regen_fuel import analyze
+        fuel=analyze(records,timeline,max_window,max_gap,meta.get("custom_capture_incomplete") is True)
+        info["fuel_comparison"]=fuel
+        section+="<h3>DPF control candidate fuel comparison (offline)</h3>"
+        section+=("<p>Only bounded group 15 ECU-model fuel observations are used. "
+                  "A frozen reference uses earlier clear-mask windows and held-out validation; "
+                  "candidate control windows never train it. Clear masks are not proof of normal combustion. "
+                  "The signed difference is not physically attributed additional fuel, and no live model is modified.</p>")
+        section+=table(("Metric","Value"),[
+            ("Status",fuel["status"]),("Validated reference cells",fuel["validated_cells"]),
+            ("Clear-window holdout MAE (L/h)",fuel["clear_holdout_mae_lph"]),
+            ("Later clear-window MAE (L/h)",fuel["later_clear_mae_lph"]),
+            ("Matched control-window mean residual (L/h)",fuel["matched_control_mean_residual_lph"])])
+        section+=table(("Evidence","Count"),sorted(fuel["counts"].items()))
     return info,section
 
 
@@ -357,7 +372,9 @@ def find_sessions(source):
     return sorted(p for p in folder.glob("s[0-9]*.csv") if re.fullmatch(r"s\d+\.csv", p.name))
 
 
-def build(source, out, shift_limits=None, dpf_options=None):
+def build(source, out, shift_limits=None, dpf_options=None, dpf_fuel_review=False):
+    if dpf_fuel_review and dpf_options is None:
+        raise ValueError("fuel comparison requires the selected DPF session")
     if dpf_options is not None:
         if (len(dpf_options)!=3 or not isinstance(dpf_options[0],str)
                 or not re.fullmatch(r"s[0-9]+",dpf_options[0])
@@ -385,7 +402,7 @@ def build(source, out, shift_limits=None, dpf_options=None):
         if shift_limits is not None:
             info["shiftmatic"],appendix=shiftmatic_appendix(path.with_name(path.stem+".shift.csv"),*shift_limits)
         if dpf_selected:
-            info["dpf"],dpf_section=dpf_appendix(path,rows,csv_hash,*dpf_options[1:])
+            info["dpf"],dpf_section=dpf_appendix(path,rows,csv_hash,*dpf_options[1:],fuel_review=dpf_fuel_review)
             appendix+=dpf_section
         (out / f"{path.stem}.html").write_text(session_page(info, rows, model_rows, appendix))
         infos.append(info)
@@ -413,6 +430,7 @@ def main():
     p.add_argument("--ba5176-dpf-session",help="exact session stem independently verified as BA/5176")
     p.add_argument("--dpf-max-window-ms",type=int,help="maximum full C1 window; all DPF options required")
     p.add_argument("--dpf-max-gap-ms",type=int,help="maximum window continuity gap")
+    p.add_argument("--dpf-fuel-review",action="store_true",help="opt in to raw group 15 fuel comparison in the selected DPF session")
     args = p.parse_args()
     dpf=(args.ba5176_dpf_session,args.dpf_max_window_ms,args.dpf_max_gap_ms)
     if any(x is not None for x in dpf):
@@ -430,7 +448,7 @@ def main():
     while True:
         if Path(args.source).exists():
             try:
-                infos = build(args.source, args.out, limits,dpf)
+                infos = build(args.source, args.out, limits,dpf,args.dpf_fuel_review)
             except ValueError as exc:
                 p.error(str(exc))
             print(f"{time.strftime('%H:%M:%S')}  {len(infos)} sessions, latest {infos[-1]['id']}", flush=True)

@@ -191,6 +191,51 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(result["unobserved_suffix_ms"],865)
         self.assertNotIn("DPF control and reset evidence",(self.out/"latest.html").read_text())
 
+    def test_dpf_fuel_review_in_existing_report(self):
+        from test_crafter_regen_fuel import synthetic
+        from test_crafter_capture_review import metadata, row
+        path=self.sessions/"s000001.csv"
+        raw=path.with_suffix(".raw")
+        meta_path=path.with_suffix(".json")
+        rows=[[i+1,1900+i*100,1800000000000+i*100,2000,36,85,12] for i in range(30)]
+        write_session(self.sessions,path.stem,rows)
+        meta=metadata()
+        meta["custom_pids"].append({"cmd":"210F","header":"7E0","reply_header":"7E8",
+                                     "reply_bytes":26,"reply_capture":True})
+        meta.update(ended_uptime_ms=4900,rows=len(rows))
+        meta_path.write_text(json.dumps(meta))
+        records=[]
+        for end,tag,data in synthetic():
+            prefix,start=tag.rsplit(":",1)
+            records.append([end+2000,prefix+":"+str(int(start)+2000),data])
+        records.append(row(68,2040,2045))
+        records.sort(key=lambda r:r[0])
+        self.write_raw(raw,records)
+        opts=("s000001",40,150)
+        normal=ocm_report.build(self.sessions,self.out,dpf_options=opts)
+        self.assertNotIn("fuel_comparison",normal[0]["dpf"])
+        before=(self.out/"s000002.html").read_bytes()
+        result=ocm_report.build(self.sessions,self.out,dpf_options=opts,dpf_fuel_review=True)[0]["dpf"]
+        fuel=result["fuel_comparison"]
+        self.assertEqual(fuel["status"],"candidate_comparison")
+        self.assertEqual(fuel["counts"]["matched_control_samples"],2)
+        self.assertAlmostEqual(fuel["matched_control_mean_residual_lph"],10*100/510,delta=.01)
+        self.assertEqual((self.out/"s000002.html").read_bytes(),before)
+        self.assertEqual(json.loads((self.out/"summary.json").read_text())["dpf_review"]["fuel_comparison"],fuel)
+        self.assertIn("DPF control candidate fuel comparison (offline)",(self.out/"s000001.html").read_text())
+        self.assertNotIn("DPF control candidate fuel comparison",(self.out/"latest.html").read_text())
+        with self.assertRaises(ValueError):
+            ocm_report.build(self.sessions,self.out,dpf_fuel_review=True)
+        cmd=[sys.executable,str(ROOT/"tools"/"ocm_report.py"),str(self.sessions),str(self.out)]
+        self.assertEqual(subprocess.run(cmd+["--dpf-fuel-review"],capture_output=True).returncode,2)
+        self.assertEqual(subprocess.run(cmd+["--dpf-fuel-review","--ba5176-dpf-session","s000001",
+            "--dpf-max-window-ms","40","--dpf-max-gap-ms","150"],capture_output=True).returncode,0)
+        meta["custom_capture_incomplete"]=True
+        meta_path.write_text(json.dumps(meta))
+        result=ocm_report.build(self.sessions,self.out,dpf_options=opts,dpf_fuel_review=True)[0]["dpf"]["fuel_comparison"]
+        self.assertEqual(result["status"],"capture_incomplete")
+        self.assertIsNone(result["matched_control_mean_residual_lph"])
+
     def test_dpf_gaps_clips_and_incomplete_capture(self):
         from test_crafter_capture_review import row, window
         _,raw,meta_path,meta,records=self.dpf_capture()

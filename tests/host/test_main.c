@@ -654,6 +654,34 @@ static void test_crafter_capture_profile(void)
     CHECK(elm_capture_line(buf,sizeof buf,100,150,"2145","7E0","7E8",ELM_CAPTURE_FRAMING_OK,maximum)<0);
 }
 
+static void test_crafter_dpf_fuel_profile(void)
+{
+    custom_pid_t pids[CUSTOM_PID_MAX];
+    size_t n=custom_pids_load("../../examples/crafter-ba5176.dpf-fuel.custom_pids.example.csv",pids,CUSTOM_PID_MAX);
+    CHECK(n==8);
+    if(n!=8)return;
+    unsigned groups=0;
+    for(size_t j=0;j<n;j++){
+        uint8_t mask=custom_pid_query_mask(pids,n,j);
+        if(!(mask&((1u<<j)-1)))groups++;
+        CHECK(mask==(j<2?3:j==2?4:j<5?24:1u<<j));
+        CHECK(pids[j].reply_capture&&!pids[j].diesel_cylinders);
+        CHECK(pids[j].reply_bytes==26&&!strcmp(pids[j].header,"7E0")&&!strcmp(pids[j].reply_header,"7E8"));
+    }
+    CHECK(groups==6&&custom_pid_diesel_profile(pids,n));
+    CHECK(custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_FUEL_PROXY)<0);
+    CHECK(custom_pid_diesel_role_index(pids,n,CUSTOM_DIESEL_INJ_REQUEST)<0);
+    CHECK(custom_pid_injection_index(pids,n)<0);
+    CHECK(!strcmp(pids[7].cmd,"210F")&&!strcmp(pids[7].unit,"L/h"));
+    uint8_t body[24]={1,105,96,52,122,80,35,20,20,52,122,91,37,0,0,37,0,0,37,0,0,37,0,0};
+    float val;
+    CHECK(custom_pid_decode(&pids[7],body,sizeof body,&val)&&NEAR(val,20.5f*100/510));
+    body[8]=255;
+    CHECK(!custom_pid_decode(&pids[7],body,sizeof body,&val));
+    body[8]=20;body[6]=0x24;
+    CHECK(!custom_pid_decode(&pids[7],body,sizeof body,&val));
+}
+
 /* Host-only simulated ELM/ECU: construct the independent wire encodings
    from fixed integer internal values. No real adapter or CAN device. */
 static void engine_sim_reply(char *out, size_t cap, uint8_t group, unsigned rpm,
@@ -1521,6 +1549,7 @@ int main(void)
     test_crafter_regen_profile();
     test_crafter_thermal_profile();
     test_crafter_capture_profile();
+    test_crafter_dpf_fuel_profile();
     test_crafter_engine_sim();
     test_crafter_engine_load_profile();
     test_crafter_dashboard_boost();

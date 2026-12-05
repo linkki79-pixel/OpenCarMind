@@ -1,0 +1,13 @@
+# EXPERIMENTAL OFFLINE RESEARCH, BA/5176 only, explicit identity and capture opt-in.
+# No confirmed physical regeneration flag; fuel is ECU-calculated, not an independent reference.
+# Verify ECU software, adapter and independent values first. Preserve existing config.
+# No fuel_proxy or injection_request learning role. No writes or forced regeneration.
+ModePID,Description,Min,Max,Units,Formula,Header,DieselCylinders,ReplyBytes,ReplyPattern,ReplyHeader,ReplyCapture,DieselRole
+2145,Therm ctl bits,0,3,,{L:0}+2*{L:1},7E0,,26,10FF??10FF??10FF??10FF??250000250000250000250000,7E8,1,diesel
+2145,Therm shft bits,0,3,,{I:0}+2*{I:1},7E0,,26,10FF??10FF??10FF??10FF??250000250000250000250000,7E8,1,
+2146,EGT low raw,0,255,,C,7E0,,26,10FF??3EC3??3000??3000??250000250000250000250000,7E8,1,
+214B,EGT preDPF est,-600,930,C,(F-100)*6,7E0,,26,053C??053C++1765??053C??250000250000250000250000,7E8,1,
+214B,EGT postDPF est,-600,930,C,(L-100)*6,7E0,,26,053C??053C??1765??053C++250000250000250000250000,7E8,1,
+2144,Soot approx,0,100,%,(C+0.5)*100/255,7E0,,26,1765**080A??1765??250000250000250000250000250000,7E8,1,
+2149,Regen km est,0,2550,km,F*10+5,7E0,,26,131B??5C0A**0878??1765??250000250000250000250000,7E8,1,
+210F,ECU fuel est,0,50,L/h,(I+0.5)*100/510,7E0,,26,0169??347A??2314**347A??250000250000250000250000,7E8,1,

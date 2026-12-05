@@ -64,7 +64,8 @@ def adapter_payload(text):
     return bytes(payload)
 
 
-def configured_groups(meta):
+def configured_groups(meta, include_fuel=False):
+    groups_allowed = (*GROUPS, 15) if include_fuel else GROUPS
     if meta.get("custom_capture_format") != "C1":
         raise ValueError("metadata does not describe a C1 capture")
     rows = meta.get("custom_pids")
@@ -79,13 +80,14 @@ def configured_groups(meta):
             str(row.get("header", "")).upper(), str(row.get("reply_header", "")).upper()) == ("7E0", "7E8"):
             if re.fullmatch(r"21[0-9A-F]{2}", cmd):
                 group = int(cmd[2:], 16)
-                if group in GROUPS:
+                if group in groups_allowed:
                     groups.add(group)
     return groups
 
 
-def read_capture(path, meta, bounds=None):
-    expected = configured_groups(meta)
+def read_capture(path, meta, bounds=None, include_fuel=False):
+    groups_allowed = (*GROUPS, 15) if include_fuel else GROUPS
+    expected = configured_groups(meta, include_fuel)
     match = re.fullmatch(r"s(\d+)\.raw", path.name)
     if match and meta.get("session_id") != int(match.group(1)):
         raise ValueError("session identity mismatch")
@@ -117,7 +119,7 @@ def read_capture(path, meta, bounds=None):
                 if bounds is not None and not bounds[0] <= start <= end <= bounds[1]:
                     raise ValueError("capture interval outside closed drive")
                 raw = unhex(row["hex"], 255)
-                if request[0] != 0x21 or len(request) != 2 or request[1] not in GROUPS:
+                if request[0] != 0x21 or len(request) != 2 or request[1] not in groups_allowed:
                     if status in ("link_changed","filter_reinit"):
                         # Other captured groups may still invalidate the link.
                         yield dict(group=None,start_ms=start,end_ms=end,status=status,payload=None,decoded=None)
@@ -140,7 +142,7 @@ def read_capture(path, meta, bounds=None):
                 raise ValueError(f"{path}:{line}: {exc}") from exc
 
 
-def load_capture(raw, metadata, drive_bounds=None):
+def load_capture(raw, metadata, drive_bounds=None, include_fuel=False):
     """Reuse the CLI's capture/provenance checks; optionally bind to a closed CSV drive."""
     meta_bytes=metadata.read_bytes()
     meta=json.loads(meta_bytes.decode("utf-8-sig"))
@@ -159,7 +161,7 @@ def load_capture(raw, metadata, drive_bounds=None):
         bounds=(first,ended)
     raw_hash=hashlib.sha256(raw.read_bytes()).hexdigest()
     meta_hash=hashlib.sha256(meta_bytes).hexdigest()
-    records=list(read_capture(raw,meta,bounds))
+    records=list(read_capture(raw,meta,bounds,include_fuel))
     if raw_hash!=hashlib.sha256(raw.read_bytes()).hexdigest() or meta_hash!=hashlib.sha256(metadata.read_bytes()).hexdigest():
         raise ValueError("capture changed during review; copy the closed session first")
     return meta,records,{"raw_sha256":raw_hash,"metadata_sha256":meta_hash}
