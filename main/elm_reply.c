@@ -238,22 +238,32 @@ bool elm_identity_verified(const elm_vehicle_identity_t *id,elm_identity_result_
     return true;
 }
 
-bool elm_legacy_identity_matches(const elm_vehicle_identity_t *id,elm_identity_result_t result,
-    char protocol,const char *header,const char *record,size_t len)
+int elm_legacy_identity_format(const elm_vehicle_identity_t *id,elm_identity_result_t result,
+    char protocol,const char *header,char *out,size_t cap)
 {
     if(result!=ELM_IDENT_CVN_UNSUPPORTED||!identity_fields_valid(id)||!id->bitmap_known||
        (id->bitmap[0]&0x54)!=0x50||id->cvn_count||
        (protocol!='6'&&protocol!='8')||!header||strlen(header)!=3||
-       header[0]!='7'||header[1]!='E'||header[2]<'0'||header[2]>'7'||!record)return false;
-    /* Canonical local opt-in: protocol, physical address, VIN, all CALIDs in
-       observed order as uppercase hex (including space/NUL padding). */
-    char expected[180];
+       header[0]!='7'||header[1]!='E'||header[2]<'0'||header[2]>'7'||!out)return -1;
+    char expected[ELM_LEGACY_PIN_MAX];
     int n=snprintf(expected,sizeof expected,"OCM-LEGACY-1 %c %s %.17s ",protocol,header,(const char*)id->vin);
-    if(n<0||(size_t)n+32u*id->calid_count>=sizeof expected)return false;
+    if(n<0||(size_t)n+32u*id->calid_count>=sizeof expected||
+       (size_t)n+32u*id->calid_count>=cap)return -1;
     static const char hex[]="0123456789ABCDEF";
     for(unsigned j=0;j<16u*id->calid_count;j++){
         unsigned b=id->calids[j];expected[n++]=hex[b>>4];expected[n++]=hex[b&15];
     }
+    expected[n]=0;
+    memcpy(out,expected,(size_t)n+1);
+    return n;
+}
+
+bool elm_legacy_identity_matches(const elm_vehicle_identity_t *id,elm_identity_result_t result,
+    char protocol,const char *header,const char *record,size_t len)
+{
+    char expected[ELM_LEGACY_PIN_MAX];
+    int n=elm_legacy_identity_format(id,result,protocol,header,expected,sizeof expected);
+    if(n<0||!record||len>=ELM_LEGACY_PIN_MAX)return false;
     if(len&&record[len-1]=='\n'){len--;if(len&&record[len-1]=='\r')len--;}
     return len==(size_t)n&&!memcmp(record,expected,len);
 }

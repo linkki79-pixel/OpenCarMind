@@ -690,6 +690,16 @@ esp_err_t sdlog_init(void)
 }
 
 bool sdlog_ok(void) { return s_ok; }
+legacy_id_file_result_t sdlog_legacy_identity(const elm_vehicle_identity_t *id,
+    elm_identity_result_t result,char protocol,const char *header)
+{
+    if(!s_lock||!s_ok||s_quiesced||SD_QUIET()||
+       xSemaphoreTake(s_lock,pdMS_TO_TICKS(200))!=pdTRUE)return LEGACY_ID_IO_ERROR;
+    legacy_id_file_result_t outcome=LEGACY_ID_IO_ERROR;
+    if(s_ok&&!s_quiesced&&!SD_QUIET())
+        outcome=legacy_identity_file(SDLOG_DIR,id,result,protocol,header);
+    xSemaphoreGive(s_lock);return outcome;
+}
 rev_diesel_store_result_t sdlog_diesel_load(const rev_diesel_store_key_t *key,rev_diesel_t *model,
     rev_diesel_store_scratch_t *scratch,uint32_t *generation)
 {

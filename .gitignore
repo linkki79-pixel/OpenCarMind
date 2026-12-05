@@ -59,6 +59,8 @@ tests/host/pair_gate_tests
 .cache/
 wifi.csv
 diesel_legacy_id.txt
+diesel_legacy_capture.txt
+diesel_legacy_candidate.txt
 config.json
 !samples/**/config.json
 __pycache__/

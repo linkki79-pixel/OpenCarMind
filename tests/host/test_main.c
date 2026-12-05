@@ -2,6 +2,8 @@
  * Build and run:  make -C tests/host   (needs clang or gcc). */
 #include "ecu_select.h"
 #include "elm_reply.h"
+#include "legacy_identity_file.h"
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -173,6 +175,74 @@ static void check_identity(const identity_tx_t *plan,size_t n,int stop,const cha
     CHECK(identity_at==n);
 }
 #define PLAN(p) p,sizeof(p)/sizeof(p[0])
+static bool legacy_test_write(const char *path,const char *text,size_t len)
+{
+    FILE *f=fopen(path,"wb");
+    if(!f)return false;
+    bool ok=fwrite(text,1,len,f)==len;
+    return fclose(f)==0&&ok;
+}
+static bool legacy_test_read(const char *path,const char *text,size_t len)
+{
+    char record[ELM_LEGACY_PIN_MAX];
+    FILE *f=fopen(path,"rb");
+    if(!f)return false;
+    size_t n=fread(record,1,sizeof record,f);
+    bool ok=n==len&&feof(f)&&!ferror(f)&&!memcmp(record,text,len);
+    return fclose(f)==0&&ok;
+}
+static void test_legacy_identity_capture(void)
+{
+    elm_vehicle_identity_t id;
+    static const identity_tx_t ba[]={ID_STEP("0900","49000150000000"),
+        ID_STEP("0902",TEST_VIN),ID_STEP("0904",TEST_CAL)};
+    check_identity(PLAN(ba),-1,"",ELM_IDENT_CVN_UNSUPPORTED,&id);
+    const char pin[]="OCM-LEGACY-1 6 7E0 WVWZZZ00Z00000001 43414C5F544553545F41303030303031";
+    char formatted[ELM_LEGACY_PIN_MAX];
+    CHECK(elm_legacy_identity_format(&id,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",formatted,sizeof formatted)==strlen(pin));
+    CHECK(!strcmp(formatted,pin));
+    CHECK(elm_legacy_identity_format(&id,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",formatted,strlen(pin))<0);
+    CHECK(elm_legacy_identity_format(&id,ELM_IDENT_CVN_UNAVAILABLE,'6',"7E0",formatted,sizeof formatted)<0);
+    char dir[]="/tmp/ocm-legacy-id-XXXXXX";
+    if(!mkdtemp(dir)){CHECK(false);return;}
+    char active[128],marker[128],candidate[128];
+    snprintf(active,sizeof active,"%s/diesel_legacy_id.txt",dir);
+    snprintf(marker,sizeof marker,"%s/diesel_legacy_capture.txt",dir);
+    snprintf(candidate,sizeof candidate,"%s/diesel_legacy_candidate.txt",dir);
+#define CAPTURE() legacy_identity_file(dir,&id,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0")
+    CHECK(CAPTURE()==LEGACY_ID_NO_MATCH);
+    CHECK(access(active,F_OK)!=0&&access(candidate,F_OK)!=0);
+    CHECK(legacy_test_write(marker,"wrong",5));
+    CHECK(CAPTURE()==LEGACY_ID_NO_MATCH&&access(candidate,F_OK)!=0);
+    static const char consent[]="OCM-LEGACY-CAPTURE-1\r\n";
+    CHECK(legacy_test_write(marker,consent,sizeof consent-1));
+    CHECK(legacy_identity_file(dir,&id,ELM_IDENT_CVN_UNAVAILABLE,'6',"7E0")==LEGACY_ID_NO_MATCH);
+    CHECK(access(candidate,F_OK)!=0);
+    CHECK(CAPTURE()==LEGACY_ID_CANDIDATE_WRITTEN);
+    snprintf(formatted,sizeof formatted,"%s\n",pin);
+    CHECK(legacy_test_read(candidate,formatted,strlen(formatted)));
+    CHECK(access(active,F_OK)!=0);
+    CHECK(CAPTURE()==LEGACY_ID_CANDIDATE_PRESENT);
+    elm_vehicle_identity_t other=id;other.vin[16]='2';
+    CHECK(legacy_identity_file(dir,&other,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0")==LEGACY_ID_CANDIDATE_PRESENT);
+    CHECK(legacy_test_read(candidate,formatted,strlen(formatted)));
+    /* Only the separately named, explicitly approved record activates. */
+    CHECK(legacy_test_write(active,formatted,strlen(formatted)));
+    CHECK(CAPTURE()==LEGACY_ID_MATCH);
+    CHECK(legacy_identity_file(dir,&other,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0")==LEGACY_ID_NO_MATCH);
+    CHECK(legacy_test_read(active,formatted,strlen(formatted)));
+    CHECK(legacy_test_write(active,"truncated",9));
+    CHECK(CAPTURE()==LEGACY_ID_NO_MATCH);
+    CHECK(legacy_test_read(active,"truncated",9));
+    CHECK(unlink(active)==0&&unlink(candidate)==0);
+    CHECK(legacy_test_write(candidate,"torn",4));
+    CHECK(CAPTURE()==LEGACY_ID_CANDIDATE_PRESENT);
+    CHECK(legacy_test_read(candidate,"torn",4)&&access(active,F_OK)!=0);
+    CHECK(unlink(candidate)==0&&unlink(marker)==0);
+    CHECK(CAPTURE()==LEGACY_ID_NO_MATCH);
+    CHECK(rmdir(dir)==0);
+#undef CAPTURE
+}
 static void test_identity_scan(void)
 {
     elm_vehicle_identity_t out;
@@ -1445,6 +1515,7 @@ int main(void)
     test_elm_reply();
     test_vehicle_info();
     test_identity_scan();
+    test_legacy_identity_capture();
     test_elm_filter();
     test_crafter_profile();
     test_crafter_regen_profile();

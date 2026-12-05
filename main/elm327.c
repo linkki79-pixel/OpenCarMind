@@ -823,16 +823,10 @@ static void diesel_identify_storage(const char *protocol,const char *broadcast_v
     if(s_diesel_id_result==ELM_IDENT_CVN_UNSUPPORTED){
         /* An explicit, local identity pin authorizes session estimates only.
            A missing, malformed or different pin leaves generic PIDs active. */
-        char record[180];
-        FILE *f=sdlog_ok()?fopen(SDLOG_DIR "/diesel_legacy_id.txt","rb"):NULL;
-        if(f){
-            size_t len=fread(record,1,sizeof record,f);
-            bool ok=len<sizeof record&&feof(f)&&!ferror(f);
-            if(fclose(f)!=0)ok=false;
-            s_diesel_legacy_match=ok&&elm_legacy_identity_matches(&id,s_diesel_id_result,
-                pn,s_poll_header,record,len);
-        }
-        s_diesel_legacy_match=s_diesel_legacy_match&&diesel_identity_active();
+        legacy_id_file_result_t stored=sdlog_legacy_identity(&id,s_diesel_id_result,pn,s_poll_header);
+        s_diesel_legacy_match=stored==LEGACY_ID_MATCH&&diesel_identity_active();
+        if(stored==LEGACY_ID_CANDIDATE_WRITTEN)sys_event(EV_INFO,"Legacy ID candidate saved locally");
+        if(stored==LEGACY_ID_IO_ERROR)sys_event(EV_WARN,"Legacy ID file unavailable");
         s_diesel_estimates_allowed=s_diesel_legacy_match;
         sys_event(EV_INFO,s_diesel_estimates_allowed?"Legacy diesel ID matched; session only":
             "Legacy diesel ID not matched; generic only");

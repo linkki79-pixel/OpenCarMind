@@ -49,6 +49,10 @@ const char *elm_identity_result_name(elm_identity_result_t result);
 /* Identity evidence for estimates, independent of persistence. Legacy opt-in
  * must match a local record byte for byte; missing CVN is never synthesized. */
 bool elm_identity_verified(const elm_vehicle_identity_t *id,elm_identity_result_t result);
+#define ELM_LEGACY_PIN_MAX 180
+/* Returns the exact local pin text length, excluding NUL, or -1. */
+int elm_legacy_identity_format(const elm_vehicle_identity_t *id,elm_identity_result_t result,
+    char protocol,const char *header,char *out,size_t cap);
 bool elm_legacy_identity_matches(const elm_vehicle_identity_t *id,elm_identity_result_t result,
     char protocol,const char *header,const char *record,size_t len);
 

@@ -6,6 +6,7 @@
 #include "sdkconfig.h"
 #include "status.h"
 #include "elm_reply.h"
+#include "legacy_identity_file.h"
 #include "rev_diesel_store.h"
 
 #define SDLOG_DIR          CONFIG_SDLOG_MOUNT_POINT "/obd"
@@ -51,6 +52,8 @@ void      sdlog_begin_drive(void);
 uint32_t  sdlog_session_id(void);
 /* Diesel state I/O is serialized with the existing logger/unmount/reset lock.
  * No disk operation in SD quiet mode; bounded lock acquisition. */
+legacy_id_file_result_t sdlog_legacy_identity(const elm_vehicle_identity_t *id,
+    elm_identity_result_t result,char protocol,const char *header);
 rev_diesel_store_result_t sdlog_diesel_load(const rev_diesel_store_key_t *key,rev_diesel_t *model,
     rev_diesel_store_scratch_t *scratch,uint32_t *generation);
 bool sdlog_diesel_save(const rev_diesel_store_key_t *key,const rev_diesel_t *model,
