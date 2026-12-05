@@ -174,3 +174,20 @@ Both original BA calibration pages select the same 25-entry Mode 01 identifier t
 The statically predicted 0100, 0120 and 0140 masks are 983B8019, 30000001 and 008A0000, respectively, including status and continuation bits. These are synthetic test expectations, never hardcoded replacements for the connected ECU's actual replies. The opt-in BA profile supplies diesel identity and the separately validated 015.3 ECU fuel proxy. The lack of a standard fuel-rate PID is not evidence that an unvalidated manufacturer value measures physical fuel flow.
 
 A host cadence regression uses these three expected masks, the production reply parser, the opt-in profile, and simulated manufacturer reads every fifth polling cycle. The 140-cycle fixture has 28 label rows; after the required 16 training and eight validation labels, it has 20 intervening prediction opportunities. The earlier request-first feature selection yielded zero predictions in those 20 rows; the corrected standard-first selection yields 20, without training on predictions. The other 92 rows remain missing before validation. Separate request-only cells are still tested. This proves behaviour in the synthetic fixture, not actual adapter speed, real-world coverage, or fuel-rate accuracy.
+
+## Engine-side readiness and on-vehicle acceptance
+
+The current experimental BA/5176 implementation has generic Mode 01 readings, opt-in strict manufacturer-specific decoding, diesel fuel-source guarding, an isolated adaptive diesel fit and a closed-drive research report. The following distinguishes implemented software from physical validation. Historical VCDS display-grid compatibility is evidence only for the labelled historical measurements, not raw reply or live device validation.
+
+| Feature | Implemented evidence path | Remaining physical acceptance |
+| --- | --- | --- |
+| RPM, speed, coolant, load, pedal | Generic read/strict diesel-tail parser | Connected ECU capabilities, freshness and reference comparison |
+| Boost target, actual absolute and relative | BA group 011 and 024 candidates; same-response ambient subtraction | Actual raw replies, ambient and pressure reference; historical display-grid check only |
+| Rail target/peak | BA 022 and 004 candidates | Raw reply and distinction between actual peak and mean pressure |
+| Injection and torque | BA groups 001, 015, 004, 008; desired angle and request, not measured delivered injection or crank torque | Independent reference and sign/scale validation |
+| Fuel rate | Direct PID 5E if available, explicit ECU proxy and separately validated diesel fit | Verify support and compare against independent fuel measurement; proxy not a direct measurement |
+| DPF/EGT | BA 067, 068, 069, 070, 073, 075 candidates | Raw replies, independently observed thermal behavior and counter resets |
+| DPF duration, spacing and partial litres | Offline observation runs, conditional spans and chronological fuel-reference comparison | Independently observed events, verified counter semantics and actual additional fuel; no forced regeneration |
+| ECU identity | Physical Mode 09 scan, strict CVN or explicit local CALID/VIN pin | Actual vehicle identity acquisition, safe fallback and reconnect test |
+
+All example profiles are off by default, with at most eight custom display slots per selected profile. The acquisition/report modes are not a claim that every signal is simultaneously displayed. No hardware flash, physical regeneration, CAN transport or live model accuracy has been established by the host tests. Use stationary read-only acceptance first and safe normal driving only after successful device/adapter verification. Retain the original logs privately and share only independently reviewed, non-identifying findings. See [the dashboard report](DASHBOARD.md#control-observation-duration-spacing-and-partial-fuel-volume) for the observation bounds.

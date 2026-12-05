@@ -219,6 +219,16 @@ class ReportTest(unittest.TestCase):
         fuel=result["fuel_comparison"]
         self.assertEqual(fuel["status"],"candidate_comparison")
         self.assertEqual(fuel["counts"]["matched_control_samples"],2)
+        integral=fuel["integrated_control_fuel"]
+        self.assertEqual(integral["covered_ms"],100)
+        self.assertEqual(integral["intervals"],1)
+        self.assertAlmostEqual(integral["covered_fraction"],.5)
+        self.assertAlmostEqual(integral["residual_l"],10*100/510*100/3600000,delta=1e-6)
+        self.assertEqual(result["control_observation_runs"][0]["observed_span_ms"],200)
+        page=(self.out/"s000001.html").read_text()
+        self.assertIn("Observed control spans and spacing",page)
+        self.assertIn("Integrated matched control fuel (partial coverage)",page)
+
         self.assertAlmostEqual(fuel["matched_control_mean_residual_lph"],10*100/510,delta=.01)
         self.assertEqual((self.out/"s000002.html").read_bytes(),before)
         self.assertEqual(json.loads((self.out/"summary.json").read_text())["dpf_review"]["fuel_comparison"],fuel)

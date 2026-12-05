@@ -327,6 +327,18 @@ def dpf_appendix(path,rows,csv_hash,max_window,max_gap,fuel_review=False):
                             ("Counter-reset observations",e["counter_reset_counts"]),
                             ("Continuity barriers",e["continuity_barriers"])):
         section+=f"<h3>{heading}</h3>"+table(("Observation","Count"),sorted(counts.items()))
+    from crafter_dpf_intervals import observation_runs
+    runs,_=observation_runs(timeline,max_gap,meta.get("custom_capture_incomplete") is True)
+    info["control_observation_runs"]=runs
+    section+="<h3>Observed control spans and spacing</h3>"
+    section+=("<p>Observed spans are not physical regeneration durations. Bracketed bounds assume a single "
+              "continuous request with no unseen transitions. Distance and time are ECU baseline counter "
+              "candidates; an unknown interval is not zero.</p>")
+    section+=table(("Run","Observed span ms","Conditional bounds ms","Previous observed start separation ms",
+                    "Distance since ECU baseline km","Same-baseline distance delta km"),
+                   ((r["run_id"],r["observed_span_ms"],r["conditional_span_bounds_ms"],
+                     r["previous_observed_start_separation_ms"],r["distance_since_ecu_baseline_km"],
+                     r["same_baseline_distance_delta_km"]) for r in runs[:100]))
     if fuel_review:
         from crafter_regen_fuel import analyze
         fuel=analyze(records,timeline,max_window,max_gap,meta.get("custom_capture_incomplete") is True)
@@ -342,6 +354,21 @@ def dpf_appendix(path,rows,csv_hash,max_window,max_gap,fuel_review=False):
             ("Later clear-window MAE (L/h)",fuel["later_clear_mae_lph"]),
             ("Matched control-window mean residual (L/h)",fuel["matched_control_mean_residual_lph"])])
         section+=table(("Evidence","Count"),sorted(fuel["counts"].items()))
+        integral=fuel["integrated_control_fuel"]
+        section+="<h3>Integrated matched control fuel (partial coverage)</h3>"
+        section+=("<p>Trapezoids join only adjacent accepted samples in the same clean run and frozen cell. "
+                  "No extrapolation to missing portions or attribution of physical extra fuel.</p>")
+        section+=table(("Metric","Value"),[
+            ("Covered ms",integral["covered_ms"]),
+            ("Observed run span ms",integral.get("observed_span_ms")),
+            ("Covered fraction",integral.get("covered_fraction")),
+            ("ECU-model litres",integral["ecu_l"]),
+            ("Clear-reference litres",integral["reference_l"]),
+            ("Signed residual litres",integral["residual_l"])])
+        section+=table(("Run","Covered ms","Coverage","Signed residual L"),[
+            (r["run_id"],r["fuel_integral"]["covered_ms"],r["fuel_integral"]["covered_fraction"],
+             r["fuel_integral"]["residual_l"]) for r in fuel["control_run_fuel"][:100]])
+
     return info,section
 
 

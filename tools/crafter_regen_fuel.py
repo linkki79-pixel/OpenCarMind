@@ -8,6 +8,7 @@ from bisect import bisect_right
 from collections import Counter
 import math
 import statistics
+from crafter_dpf_intervals import adjacent, observation_runs
 
 TRAIN = 16
 VALIDATE = 8
@@ -28,10 +29,7 @@ def bounded(cell):
 def classify(a, b, max_gap):
     # The window review already emits explicit barriers on resets, failed
     # acquisition and gaps. Never treat a single clear sample as normal.
-    if (a["end_ms"] > b["start_ms"] or
-            not 0 < b["end_ms"] - a["end_ms"] <= max_gap):
-        return None
-    if any(w.get("reset_requested") or w.get("counter_drop_fields") for w in (a, b)):
+    if not adjacent(a,b,max_gap):
         return None
     if a["phase"] == b["phase"] == "control_mask_clear":
         if (max(abs(b[k] - a[k]) for k in ("pre", "post")) < 12
@@ -49,6 +47,11 @@ def analyze(records, timeline, max_window, max_gap, capture_incomplete=False):
     counts = Counter()
     cells = {}
     residuals = []
+    previous_control = None
+    runs, by_index = observation_runs(timeline,max_gap,capture_incomplete)
+    totals = {"intervals":0,"covered_ms":0,"ecu_l":0.0,"reference_l":0.0,"residual_l":0.0}
+    for run in runs:
+        run["fuel_integral"] = dict(totals)
     clear_errors = []
     later_clear_errors = []
     result = {
@@ -67,8 +70,16 @@ def analyze(records, timeline, max_window, max_gap, capture_incomplete=False):
     if capture_incomplete:
         return dict(result, status="capture_incomplete", counts=dict(counts),
                     validated_cells=0, clear_holdout_mae_lph=None, later_clear_mae_lph=None,
-                    matched_control_mean_residual_lph=None)
-    for a, b in zip(timeline, timeline[1:]):
+                    matched_control_mean_residual_lph=None,
+                    integrated_control_fuel=dict(totals,ecu_l=None,reference_l=None,residual_l=None,
+                                                 observed_span_ms=0,covered_fraction=None),
+                    control_run_fuel=[])
+    for index,(a,b) in enumerate(zip(timeline,timeline[1:]),1):
+        if b.get("reason") in ("link_changed","filter_reinit"):
+            # Never reuse a previous connection's research reference.
+            cells.clear()
+        if previous_control is not None and previous_control[0] != index-1:
+            previous_control = None
         kind = classify(a, b, max_gap)
         if kind is None:
             counts["excluded_phase_or_gap"] += 1
@@ -126,9 +137,40 @@ def analyze(records, timeline, max_window, max_gap, capture_incomplete=False):
         if kind == "control_candidate":
             residuals.append(delta)
             counts["matched_control_samples"] += 1
+            run=by_index.get(index)
+            if run is None:
+                previous_control=None
+                continue
+            t=item["end_ms"]
+            reference=cell["mean"]
+            if previous_control is not None:
+                pi,pr,pk,pt,pfuel,pref=previous_control
+                dt=t-pt
+                # Only adjacent accepted pairs within the same clean run
+                # and the same frozen reference cell. No extrapolation.
+                if pi==index-1 and pr==run["run_id"] and pk==key and 0<dt<=max_gap:
+                    actual_l=(pfuel+fuel)*dt/7200000
+                    reference_l=(pref+reference)*dt/7200000
+                    for dest in (totals,run["fuel_integral"]):
+                        dest["intervals"]+=1
+                        dest["covered_ms"]+=dt
+                        dest["ecu_l"]+=actual_l
+                        dest["reference_l"]+=reference_l
+                        dest["residual_l"]+=actual_l-reference_l
+            previous_control=(index,run["run_id"],key,t,fuel,reference)
         else:
             counts["later_clear_samples"] += 1
             later_clear_errors.append(abs(delta))
+    def finish(integral, span):
+        if not integral["intervals"]:
+            integral.update(ecu_l=None,reference_l=None,residual_l=None)
+        integral["observed_span_ms"]=span
+        integral["covered_fraction"]=integral["covered_ms"]/span if span else None
+        return integral
+    for run in runs:
+        finish(run["fuel_integral"],run["observed_span_ms"])
+    result["control_run_fuel"]=runs
+    result["integrated_control_fuel"]=finish(totals,sum(r["observed_span_ms"] for r in runs))
     result.update(status="candidate_comparison" if residuals else "insufficient_evidence",
                   counts=dict(counts), validated_cells=sum(c["accepted"] for c in cells.values()),
                   clear_holdout_mae_lph=statistics.fmean(clear_errors) if clear_errors else None,
