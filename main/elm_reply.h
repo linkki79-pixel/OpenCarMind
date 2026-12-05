@@ -46,6 +46,12 @@ typedef struct {
 elm_identity_result_t elm_read_vehicle_identity(elm_reply_tx_t tx,bool (*active)(void),bool (*same_link)(void),
     const char *rx,const char *broadcast_vin,uint32_t timeout_ms,elm_vehicle_identity_t *out);
 const char *elm_identity_result_name(elm_identity_result_t result);
+/* Identity evidence for estimates, independent of persistence. Legacy opt-in
+ * must match a local record byte for byte; missing CVN is never synthesized. */
+bool elm_identity_verified(const elm_vehicle_identity_t *id,elm_identity_result_t result);
+bool elm_legacy_identity_matches(const elm_vehicle_identity_t *id,elm_identity_result_t result,
+    char protocol,const char *header,const char *record,size_t len);
+
 
 /* A C1 capture row in the existing raw CSV. Bounded normalized adapter text,
  * encoded as hex; the requested filter is NOT an observed CAN sender ID. */

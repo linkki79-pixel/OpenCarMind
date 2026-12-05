@@ -144,6 +144,7 @@ EXT_RAM_BSS_ATTR static rev_diesel_store_key_t s_diesel_key;
 EXT_RAM_BSS_ATTR static rev_diesel_store_scratch_t s_diesel_disk;
 #define DIESEL_SAVE_MS 60000u
 static bool s_diesel_key_ok,s_diesel_store_enabled,s_diesel_save_failed;
+static bool s_diesel_estimates_allowed,s_diesel_legacy_match;
 static uint32_t s_diesel_generation,s_diesel_loaded_labels,s_diesel_saved_labels,
                 s_diesel_saved_invalidated,s_diesel_last_save_ms;
 static unsigned s_diesel_loaded_cells;
@@ -785,14 +786,14 @@ static bool diesel_identity_active(void)
 
 static void diesel_identify_storage(const char *protocol,const char *broadcast_vin)
 {
-    s_diesel_key_ok=false;
+    s_diesel_key_ok=s_diesel_estimates_allowed=s_diesel_legacy_match=false;
     s_diesel_id_result=ELM_IDENT_NOT_ATTEMPTED;
     s_diesel_id_bitmap_known=s_diesel_id_vin_read=false;
     s_diesel_id_calids=s_diesel_id_cvns=0;
     memset(s_diesel_id_bitmap,0,sizeof s_diesel_id_bitmap);
     memset(&s_diesel_key,0,sizeof s_diesel_key);
     if(!rev_diesel_identity_active(&s_fuel_identity)||!s_diesel_pair_allowed||
-       !ml_rev_active()||sched_safe_mode()||!sdlog_ok()||!custom_read_active())return;
+       sched_safe_mode()||!custom_read_active())return;
 #if CONFIG_OBD_BLE_PAIR_CONFIRM && BOARD_MOSAICO
     if(obd_ble_adapter_changed())return;
 #endif
@@ -801,7 +802,7 @@ static void diesel_identify_storage(const char *protocol,const char *broadcast_v
        s_poll_header[0]!='7'||s_poll_header[1]!='E'||s_poll_header[2]<'0'||s_poll_header[2]>'7')return;
     rev_diesel_label_t source=pid_supported(0x5E)?REV_DIESEL_LABEL_PID:
         s_diesel_proxy_idx>=0?REV_DIESEL_LABEL_ECU_PROXY:REV_DIESEL_LABEL_NONE;
-    if(source==REV_DIESEL_LABEL_NONE)return;
+    if(!pid_supported(0x0C))return;
     const custom_pid_t *proxy=s_diesel_proxy_idx>=0?&s_custom[s_diesel_proxy_idx]:NULL;
     const custom_pid_t *request=s_diesel_request_idx>=0?&s_custom[s_diesel_request_idx]:NULL;
     char rx[4]="7E8";
@@ -818,11 +819,27 @@ static void diesel_identify_storage(const char *protocol,const char *broadcast_v
     s_diesel_id_calids=id.calid_count;s_diesel_id_cvns=id.cvn_count;
     if(s_diesel_id_result==ELM_IDENT_FILTER_REINIT||
        (s_diesel_id_result==ELM_IDENT_LINK_CHANGED&&!obd_link_current()))s_adapter_reinit=true;
-    if(s_diesel_id_result!=ELM_IDENT_COMPLETE||!diesel_identity_active()){
-        if(s_diesel_id_result==ELM_IDENT_CVN_UNSUPPORTED)
-            sys_event(EV_INFO,"Diesel memory: CVN not advertised; session only");
-        return;
+    if(!diesel_identity_active())return;
+    if(s_diesel_id_result==ELM_IDENT_CVN_UNSUPPORTED){
+        /* An explicit, local identity pin authorizes session estimates only.
+           A missing, malformed or different pin leaves generic PIDs active. */
+        char record[180];
+        FILE *f=sdlog_ok()?fopen(SDLOG_DIR "/diesel_legacy_id.txt","rb"):NULL;
+        if(f){
+            size_t len=fread(record,1,sizeof record,f);
+            bool ok=len<sizeof record&&feof(f)&&!ferror(f);
+            if(fclose(f)!=0)ok=false;
+            s_diesel_legacy_match=ok&&elm_legacy_identity_matches(&id,s_diesel_id_result,
+                pn,s_poll_header,record,len);
+        }
+        s_diesel_legacy_match=s_diesel_legacy_match&&diesel_identity_active();
+        s_diesel_estimates_allowed=s_diesel_legacy_match;
+        sys_event(EV_INFO,s_diesel_estimates_allowed?"Legacy diesel ID matched; session only":
+            "Legacy diesel ID not matched; generic only");
+        return; /* never create a strict checkpoint key without CVN */
     }
+    s_diesel_estimates_allowed=elm_identity_verified(&id,s_diesel_id_result)&&diesel_identity_active();
+    if(!s_diesel_estimates_allowed||source==REV_DIESEL_LABEL_NONE||!ml_rev_active()||!sdlog_ok())return;
     s_diesel_key_ok=rev_diesel_store_key_make(&s_diesel_key,id.vin,id.calids,id.cvns,id.calid_count,
         pn,s_poll_header,s_fuel_identity.reported,source,s_supported,proxy,request);
     if(s_diesel_key_ok)sys_event(EV_INFO,"Diesel memory: ECU identity acquired");
@@ -996,6 +1013,12 @@ static bool elm_initialise(void)
     if (s_injection_idx >= 0 && !pid_supported(0x0C)) s_injection_idx = -1;
     diesel_identify_storage(protocol,vin);
     if(s_adapter_reinit || !custom_read_active())return false;
+    if(s_diesel_configured&&!s_diesel_estimates_allowed){
+        /* Keep the diesel suppression flag: never substitute gasoline
+           estimates when an explicitly diesel profile cannot be identified. */
+        s_custom_n=0;
+        s_injection_idx=s_diesel_proxy_idx=s_diesel_request_idx=-1;
+    }
     probe_resp_count(protocol);
     fault_engine_reset();
     STATUS_LOCK();
@@ -1087,6 +1110,8 @@ static void diesel_summary(void)
         elm_identity_result_name(s_diesel_id_result),bitmap,s_diesel_id_vin_read?"true":"false",
         s_diesel_id_calids,s_diesel_id_cvns,s_diesel_key_ok?"true":"false");
     sdlog_meta_set_json("diesel_identity",identity);
+    sdlog_meta_set_json("diesel_profile_identity",s_diesel_legacy_match?"\"legacy_calid_matched\"":
+        s_diesel_estimates_allowed?"\"strict_cvn\"":"\"generic_only\"");
     char json[640];
     const char *memory=!s_diesel_key_ok?
         (s_diesel_id_result==ELM_IDENT_CVN_UNSUPPORTED?"cvn_not_supported":"identity_unavailable"):
@@ -1365,7 +1390,7 @@ static void obd_task(void *arg)
         STATUS_UNLOCK();
         s_factory_drive_active=!rev_diesel_identity_suppressed(&s_fuel_identity);
         if(s_factory_drive_active)rev_drive_started();
-        s_diesel_learner_enabled=ml_rev_active() && s_diesel_pair_allowed && !sched_safe_mode();
+        s_diesel_learner_enabled=ml_rev_active() && s_diesel_pair_allowed && s_diesel_estimates_allowed && !sched_safe_mode();
         diesel_store_begin((uint32_t)(esp_timer_get_time()/1000));
         bool suppress_factory=rev_diesel_identity_suppressed(&s_fuel_identity);
         ml_set_factory_suppressed(suppress_factory);
@@ -1527,7 +1552,8 @@ static void obd_task(void *arg)
                     rev_est_t re={0};
                     if(!suppress)rev_estimates(&snap,&re);
                     uint32_t now_ms=(uint32_t)(t_us/1000);
-                    bool diesel_ok=rev_diesel_identity_active(&s_fuel_identity)&&drive_epoch==s_link_epoch&&s_link_up;
+                    bool diesel_ok=s_diesel_estimates_allowed&&rev_diesel_identity_active(&s_fuel_identity)&&
+                        s_diesel_identity_epoch==s_link_epoch&&drive_epoch==s_link_epoch&&s_link_up;
                     bool learn=s_diesel_learner_enabled&&ml_rev_active();
 #if CONFIG_OBD_BLE_PAIR_CONFIRM && BOARD_MOSAICO
                     learn=learn&&!obd_ble_adapter_changed();

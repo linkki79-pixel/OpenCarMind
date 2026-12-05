@@ -58,6 +58,7 @@ tests/host/pair_gate_tests
 # clangd index
 .cache/
 wifi.csv
+diesel_legacy_id.txt
 config.json
 !samples/**/config.json
 __pycache__/

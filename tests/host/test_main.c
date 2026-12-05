@@ -181,11 +181,66 @@ static void test_identity_scan(void)
     check_identity(PLAN(ba),-1,"",ELM_IDENT_CVN_UNSUPPORTED,&out);
     CHECK(out.bitmap_known&&out.bitmap[0]==0x50&&out.vin_read&&out.calid_count==1&&!out.cvn_count);
     CHECK(!strcmp(elm_identity_result_name(ELM_IDENT_CVN_UNSUPPORTED),"cvn_not_supported"));
+    /* Synthetic local pin: never invent a CVN or accept a partial/wrong ID. */
+    const char pin[]="OCM-LEGACY-1 6 7E0 WVWZZZ00Z00000001 43414C5F544553545F41303030303031";
+#define MATCH(id,r,p,h,t,n) elm_legacy_identity_matches(id,r,p,h,t,n)
+    CHECK(MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    CHECK(!elm_identity_verified(&out,ELM_IDENT_CVN_UNSUPPORTED));
+    CHECK(!MATCH(&out,ELM_IDENT_CVN_UNAVAILABLE,'6',"7E0",pin,strlen(pin)));
+    CHECK(!MATCH(&out,ELM_IDENT_LINK_CHANGED,'6',"7E0",pin,strlen(pin)));
+    CHECK(!MATCH(&out,ELM_IDENT_VIN_CONFLICT,'6',"7E0",pin,strlen(pin)));
+    CHECK(!MATCH(&out,ELM_IDENT_COMPLETE,'6',"7E0",pin,strlen(pin)));
+    CHECK(!MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'8',"7E0",pin,strlen(pin)));
+    CHECK(!MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E1",pin,strlen(pin)));
+    CHECK(!MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'6',"7DF",pin,strlen(pin)));
+    CHECK(!MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)-1));
+    CHECK(!MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,sizeof pin)); /* embedded NUL */
+    CHECK(!MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",NULL,0));
+    CHECK(!MATCH(NULL,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    char line[180];snprintf(line,sizeof line,"%s\r\n",pin);
+    CHECK(MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",line,strlen(line)));
+    snprintf(line,sizeof line,"%s\n\n",pin);
+    CHECK(!MATCH(&out,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",line,strlen(line)));
+    elm_vehicle_identity_t bad=out;
+    bad.vin[16]='2';
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    bad=out;bad.calids[5]='X';
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    bad=out;bad.vin_read=false;
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    bad=out;bad.bitmap_known=false;
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    bad=out;bad.bitmap[0]|=0x04;
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    bad=out;bad.cvn_count=1;
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    bad=out;bad.calid_count=2;memcpy(bad.calids+16,bad.calids,16);
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",pin,strlen(pin)));
+    snprintf(line,sizeof line,"%s%s",pin,"43414C5F544553545F41303030303031");
+    CHECK(MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",line,strlen(line)));
+    bad.calid_count=4;memcpy(bad.calids+32,bad.calids,32);
+    snprintf(line,sizeof line,"%s%s%s%s",pin,"43414C5F544553545F41303030303031",
+        "43414C5F544553545F41303030303031","43414C5F544553545F41303030303031");
+    CHECK(MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",line,strlen(line)));
+    bad.calid_count=5;
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",line,strlen(line)));
+    bad=out;memset(bad.calids,'0',16);
+    snprintf(line,sizeof line,"OCM-LEGACY-1 6 7E0 WVWZZZ00Z00000001 30303030303030303030303030303030");
+    CHECK(!MATCH(&bad,ELM_IDENT_CVN_UNSUPPORTED,'6',"7E0",line,strlen(line)));
+#undef MATCH
+
     static const identity_tx_t full[]={ID_STEP("0900","49000154000000"),
         ID_STEP("0902",TEST_VIN),ID_STEP("0904",TEST_CAL),ID_STEP("0906",TEST_CVN)};
     check_identity(PLAN(full),-1,"WVWZZZ00Z00000001",ELM_IDENT_COMPLETE,&out);
     CHECK(out.bitmap_known&&out.vin_read&&out.calid_count==1&&out.cvn_count==1);
     CHECK(!memcmp(out.cvns,"\x12\x34\x56\x78",4));
+    CHECK(elm_identity_verified(&out,ELM_IDENT_COMPLETE));
+    bad=out;memset(bad.cvns,0,4);CHECK(!elm_identity_verified(&bad,ELM_IDENT_COMPLETE));
+    bad=out;memset(bad.cvns,255,4);CHECK(!elm_identity_verified(&bad,ELM_IDENT_COMPLETE));
+    bad=out;bad.calid_count=2;CHECK(!elm_identity_verified(&bad,ELM_IDENT_COMPLETE));
+    bad=out;bad.vin[0]='I';CHECK(!elm_identity_verified(&bad,ELM_IDENT_COMPLETE));
+    bad=out;bad.calids[0]=0;CHECK(!elm_identity_verified(&bad,ELM_IDENT_COMPLETE));
+
     static const identity_tx_t no_bitmap[]={ID_STEP("0900","NO DATA"),
         ID_STEP("0902",TEST_VIN),ID_STEP("0904",TEST_CAL),ID_STEP("0906",TEST_CVN)};
     check_identity(PLAN(no_bitmap),-1,"",ELM_IDENT_COMPLETE,&out);

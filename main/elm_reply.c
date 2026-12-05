@@ -201,6 +201,63 @@ elm_identity_result_t elm_read_vehicle_identity(elm_reply_tx_t tx,bool (*active)
     return ELM_IDENT_COMPLETE;
 }
 
+static bool identity_fields_valid(const elm_vehicle_identity_t *id)
+{
+    if(!id||!id->vin_read||!id->calid_count||id->calid_count>4)return false;
+    bool varied=false;
+    for(unsigned j=0;j<17;j++){
+        unsigned c=id->vin[j];
+        if(!((c>='0'&&c<='9')||(c>='A'&&c<='Z'&&c!='I'&&c!='O'&&c!='Q')))return false;
+        varied|=c!=id->vin[0];
+    }
+    if(!varied)return false;
+    for(unsigned j=0;j<id->calid_count;j++){
+        bool alnum=false,ended=false,nonzero=false;
+        for(unsigned k=0;k<16;k++){
+            unsigned c=id->calids[j*16+k];
+            if(!c){ended=true;continue;}
+            if(ended||c<32||c>126)return false;
+            alnum|=(c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z');
+            nonzero|=c!='0'&&c!=' ';
+        }
+        if(!alnum||!nonzero)return false;
+    }
+    return true;
+}
+
+bool elm_identity_verified(const elm_vehicle_identity_t *id,elm_identity_result_t result)
+{
+    if(result!=ELM_IDENT_COMPLETE||!identity_fields_valid(id)||id->calid_count!=id->cvn_count)return false;
+    for(unsigned j=0;j<id->cvn_count;j++){
+        bool nonzero=false,nonff=false;
+        for(unsigned k=0;k<4;k++){
+            unsigned c=id->cvns[j*4+k];nonzero|=c!=0;nonff|=c!=255;
+        }
+        if(!nonzero||!nonff)return false;
+    }
+    return true;
+}
+
+bool elm_legacy_identity_matches(const elm_vehicle_identity_t *id,elm_identity_result_t result,
+    char protocol,const char *header,const char *record,size_t len)
+{
+    if(result!=ELM_IDENT_CVN_UNSUPPORTED||!identity_fields_valid(id)||!id->bitmap_known||
+       (id->bitmap[0]&0x54)!=0x50||id->cvn_count||
+       (protocol!='6'&&protocol!='8')||!header||strlen(header)!=3||
+       header[0]!='7'||header[1]!='E'||header[2]<'0'||header[2]>'7'||!record)return false;
+    /* Canonical local opt-in: protocol, physical address, VIN, all CALIDs in
+       observed order as uppercase hex (including space/NUL padding). */
+    char expected[180];
+    int n=snprintf(expected,sizeof expected,"OCM-LEGACY-1 %c %s %.17s ",protocol,header,(const char*)id->vin);
+    if(n<0||(size_t)n+32u*id->calid_count>=sizeof expected)return false;
+    static const char hex[]="0123456789ABCDEF";
+    for(unsigned j=0;j<16u*id->calid_count;j++){
+        unsigned b=id->calids[j];expected[n++]=hex[b>>4];expected[n++]=hex[b&15];
+    }
+    if(len&&record[len-1]=='\n'){len--;if(len&&record[len-1]=='\r')len--;}
+    return len==(size_t)n&&!memcmp(record,expected,len);
+}
+
 static bool capture_hex(const char *s, size_t n)
 {
     if (!s || strlen(s)!=n) return false;

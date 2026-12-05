@@ -73,6 +73,14 @@ static void test_diesel_cycle_gate(void)
     c.same_link=true;c.active=false;
     unsigned labels=m.labels;
     CHECK(replay_pick(&m,&c,&src)==4&&src==FUEL_PID&&m.labels==labels);
+    /* Unmatched legacy identity: no fuel proxy, fit or gasoline fallback,
+       even with otherwise fresh data. Direct zero is still a valid reading. */
+    diesel_cycle_t unmatched=c;
+    unmatched.rate.state=DIESEL_NO_DATA;
+    unmatched.proxy=(diesel_read_t){DIESEL_VALID,6,c.now_ms,c.now_ms};
+    CHECK(replay_pick(&m,&unmatched,&src)<0&&src==FUEL_NONE&&m.labels==labels);
+    unmatched.rate=(diesel_read_t){DIESEL_VALID,0,c.now_ms,c.now_ms};
+    CHECK(replay_pick(&m,&unmatched,&src)==0&&src==FUEL_PID&&m.labels==labels);
     c.active=true;c.learning=false;
     CHECK(replay_pick(&m,&c,&src)==4&&m.labels==labels);
     c.learning=true;c.coolant.value=40;
