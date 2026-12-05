@@ -100,6 +100,20 @@ Groups 4, 8, 11, 15, 22 and 24 have their full eight-cell response signatures ch
 
 The separate [engine-load profile](../examples/crafter-ba5176.engine-load.custom_pids.example.csv) uses eight display slots with four distinct ordinary read-only requests (15, 11, 22, 4). Signed estimates use the nominal code value relative to its offset (truncation-toward-zero quantization), and nonnegative fields use bin-centre estimates. Signed clipping endpoints and positive upper clipping are rejected. The offline decoder gives candidate intervals instead of false precision. Existing profiles are retained and no profile is automatically loaded.
 
+## Historical VCDS display-grid cross-check
+
+The offline tool `tools/crafter_vcds_review.py` audits historical BA/5176 VCDS exports with groups 003, 011 and 022. It checks the ECU identification in the file header, the group and field order, units, finite numeric values and each group's own strictly increasing timestamps. The header alone is not evidence that every later reply has the same layout. A gap (default two seconds, an analysis setting) starts a separate segment. All twelve displayed measurement columns must remain compatible with the expected quantized display scales in that segment. Missing or incompatible values quarantine the entire segment, not just individual surprising readings.
+
+~~~sh
+python3 tools/crafter_vcds_review.py /path/to/closed-vcds-log.csv --max-gap-s 2
+~~~
+
+Conventional display steps used for this review are 21 rpm, 5 mg/str for group 003 air-mass columns, 10.2 mbar for group 011 absolute pressures, 6.9 bar for group 022 rail pressures, and 101/256 percentage points for the duty columns. The printed decimal precision is accounted for. These assumptions are display-grid checks, not independent documentation of every actual ECU reply. An alternate 2.44 or 10.2 step in a differently labelled column is a diagnostic hint only. The tool does not silently rename channels, accept partial segments, or use those values for calibration.
+
+For compatible segments the tool compares inferred byte codes for the already statically traced group 011 and 022 fields to the BA integer inverse intervals. It excludes clipping endpoints 00 and FF from the bounded comparison. Inferred codes are not recorded wire bytes. A numerical difference between the conventional VCDS display formula and the BA inverse centre is not an error measured against a physical pressure sensor. Group 022's actual pressure label still does not establish that the internal variable is mean pressure rather than peak pressure. No atmospheric pressure is assumed to derive gauge boost. No group 015 fuel, DPF regeneration, CALID, transport or live identity is verified by these exports.
+
+An optional `--secondary-log /path/to/normalized-pull.csv` reviews a separate normalized pull with timestamps and the seven columns RPM, specified and actual air mass, boost and rail pressures. It has no ECU identity header and may contain held or repeated readings. The report retains separate counts and the number of unique inferred codes, never pools it as independent evidence. The report includes input hashes, segment coverage and numeric summaries, not raw rows, VIN or VCID. Keep actual logs and their reports private. Exit 0 means at least one primary compatible segment; exit 1 means no primary compatible segment; exit 2 means invalid input. Synthetic tests exercise header, clock, missing data, changed layout, clipping and source separation. Existing firmware and learned state are unchanged.
+
 ## Apparent drivetrain-input power and fuel efficiency
 
 The homologous reference writer and measurement metadata for BA CAN 0x312 D0-D1 identify its static torque source as CoDT_trqGbx (gearbox-related torque, internal scale 0.1 Nm/raw). This is separate from the FMTC_trqInr internal torque variable: the traced calculation includes correction terms and a subtraction before the CAN encoding. It is an ECU-model output, not measured dynamometer torque. The existing passive CAN decoder is unchanged.
