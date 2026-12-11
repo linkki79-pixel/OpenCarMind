@@ -1,0 +1,459 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 92a91c4..24598c2 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -47,7 +47,7 @@ endif()
+ idf_component_register(
+     SRCS ${ocm_board_srcs}
+          "headless_main.c"
+-         "vlinker_raw_test.c" "vlinker_raw_selftest.c" "vag_diag_core.c" "vlinker_collect_supervisor.c"
++         "vlinker_raw_test.c" "vlinker_raw_selftest.c" "vag_diag_core.c" "vlinker_collect_supervisor.c" "vlinker_collect_wire.c" "vlinker_collect_usb.c"
+          "vag_elm_read.c" "vag_tp20.c" "vag_elm_tp20.c" "vag_qualify.c" "elm_reply.c"
+          "vag_device_tests/test_vag_diag_core.c" "vag_device_tests/test_vag_elm_read.c"
+          "vag_device_tests/test_vag_tp20.c" "vag_device_tests/test_vag_qualify.c"
+diff --git a/main/elm327.c b/main/elm327.c
+index 633eb9b..bc7bf87 100644
+--- a/main/elm327.c
++++ b/main/elm327.c
+@@ -6,6 +6,9 @@
+ #include <stdint.h>
+ #include <stdatomic.h>
+ #include "vlinker_raw_test.h"
++#include "vlinker_collect_supervisor.h"
++#include "vlinker_collect_usb.h"
++#include "esp_random.h"
+ #include "vag_diag_core.h"
+ #include "ml_infer.h"
+ #include "rev_task.h"
+@@ -52,6 +55,14 @@ static SemaphoreHandle_t    s_txn_lock;
+ static _Atomic unsigned s_raw_ticket,s_raw_rx_drops;
+ static _Atomic bool s_raw_busy,s_raw_fenced;
+ static _Atomic int s_raw_last_status=-1;
++/* Only the existing OBD task owns the R03 run, including fresh-link
++ * reinitialization. No second ELM worker, no automatic production start. */
++static _Atomic bool s_collect_active;
++static vcs_t s_collect;
++static uint64_t s_collect_adapter;
++static uint32_t s_collect_ordinary_epoch;
++static vlinker_collect_round_t s_collect_scratch[3];
++static uint8_t s_collect_record[VCS_RECORD_HEADER+VCS_RECORD_ROUND*3+4];
+ 
+ /* ------------------------------------------------------------------ field table */
+ typedef struct {
+@@ -151,6 +162,29 @@ EXT_RAM_BSS_ATTR static char s_explore_json[256];
+ static volatile uint32_t s_link_epoch;
+ static volatile int64_t  s_link_up_ms;
+ 
++/* This headless board has no qualified independent motion input. A
++ * future hardware-specific provider must explicitly implement this hook.
++ * No console command can make it return true. */
++__attribute__((weak)) bool elm_bench_collect_stationary(uint64_t *checked_ms){
++    if(checked_ms)*checked_ms=0;
++    return false;
++}
++static bool collect_stationary(uint64_t now,uint64_t *checked){
++    return elm_bench_collect_stationary(checked)&&*checked<=now&&
++           now-*checked<=VCS_STATIONARY_FRESH_MS;
++}
++static bool collect_permission(void){
++    if(!atomic_load(&s_collect_active))return true;
++    uint64_t now=(uint64_t)(esp_timer_get_time()/1000),checked=0;
++    return !s_halt&&!s_explore_req&&!sched_safe_mode()&&!atomic_load(&s_raw_fenced)&&
++           now<s_collect.lease_until_ms&&collect_stationary(now,&checked);
++}
++static bool collect_transport_ok(void){
++    return !atomic_load(&s_collect_active)||(collect_permission()&&s_link_up&&
++        s_link_epoch==s_collect_ordinary_epoch&&s_collect_adapter&&
++        obd_ble_bench_saved_identity()==s_collect_adapter);
++}
++
+ static void show_prompt(const char *text, uint32_t ms)
+ {
+     STATUS_LOCK();
+@@ -188,13 +222,13 @@ void elm_link_changed(bool up)
+ int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_ms)
+ {
+     if (resp_sz) resp[0] = 0;
+-    if (!s_link_up || s_halt) return -2;
++    if (!s_link_up || s_halt || !collect_transport_ok()) return -2;
+     /* bounded: one transaction holds the lock for at most timeout_ms, so waiting longer than that means it is stuck */
+     if (xSemaphoreTake(s_txn_lock, pdMS_TO_TICKS(timeout_ms + 1000)) != pdTRUE) {
+         ESP_LOGW(TAG, "ELM busy, '%s' skipped", cmd);
+         return -1;
+     }
+-    if (!s_link_up || s_halt) {
++    if (!s_link_up || s_halt || !collect_transport_ok()) {
+         xSemaphoreGive(s_txn_lock);
+         return -2;
+     }
+@@ -212,9 +246,12 @@ int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_m
+     bool got_prompt = false;
+     while (!got_prompt) {
+         int64_t left = deadline - esp_timer_get_time();
+-        if (left <= 0 || !s_link_up) break;
++        if (left <= 0 || !s_link_up || !collect_transport_ok()) break;
+         uint8_t chunk[64];
+-        size_t r = xStreamBufferReceive(s_rx, chunk, sizeof chunk, pdMS_TO_TICKS(left / 1000 + 1));
++        uint32_t wait_ms=(uint32_t)(left/1000+1);
++        if(atomic_load(&s_collect_active)&&wait_ms>20u)wait_ms=20u;
++        TickType_t wait=pdMS_TO_TICKS(wait_ms);
++        size_t r = xStreamBufferReceive(s_rx, chunk, sizeof chunk, wait?wait:1);
+         for (size_t i = 0; i < r; i++) {
+             char c = (char)chunk[i];
+             if (c == '>') { got_prompt = true; break; }
+@@ -226,6 +263,7 @@ int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_m
+     xSemaphoreGive(s_txn_lock);
+     sched_kick();             /* a bounded step finished: the poll cycle is slow at worst, not hung */
+ 
++    if (!collect_transport_ok()) return -2;
+     if (!got_prompt) {
+         ESP_LOGW(TAG, "timeout on '%s' (got '%s')", cmd, !strcmp(cmd,"0902") ? "<redacted>" : resp);
+         return s_link_up ? -1 : -2;
+@@ -684,9 +722,9 @@ static bool elm_initialise(void)
+         if (rc > 0 && (tries == 2 || tries == 10) && (strstr(resp, "UNABLE") || strstr(resp, "ERROR")) &&
+             try_protocols(resp, sizeof resp)) break;
+         vTaskDelay(pdMS_TO_TICKS(3000));
+-    } while (++tries < 20 && s_link_up && !s_halt && !s_explore_req);
++    } while (++tries < 20 && s_link_up && !s_halt && !s_explore_req && collect_transport_ok());
+     if (s_explore_req) return false;                                   /* a connection search was asked for */
+-    if (!s_link_up || s_halt || tries >= 20) { if (s_link_up && !s_halt) sys_event(EV_WARN, "ECU not answering: ignition off?"); return false; }
++    if (!s_link_up || s_halt || tries >= 20 || !collect_transport_ok()) { if (s_link_up && !s_halt) sys_event(EV_WARN, "ECU not answering: ignition off?"); return false; }
+ 
+     sdlog_begin_drive();                   /* the ECU answered: a new session if the last drive was closed */
+     sdlog_meta_set_adapter(st_name, st_addr, ati, batch);
+@@ -908,7 +946,7 @@ static void run_explore(void)
+     s_exploring = false;
+ }
+ 
+-typedef struct { uint32_t epoch; unsigned drops; bool sync;
++typedef struct { uint32_t epoch; unsigned drops; bool sync,collecting,locked;
+     uint64_t first_line_ms,last_line_ms,last_data_ms;bool have_times; } bench_raw_owner_t;
+ static uint64_t bench_now(void *ctx){
+     (void)ctx;return (uint64_t)(esp_timer_get_time()/1000);
+@@ -916,7 +954,8 @@ static uint64_t bench_now(void *ctx){
+ static bool bench_active(void *ctx){
+     bench_raw_owner_t *o=ctx;
+     return o->sync && atomic_load(&s_raw_busy)&&!s_halt&&s_link_up&&
+-        s_link_epoch==o->epoch&&atomic_load(&s_raw_rx_drops)==o->drops;
++        s_link_epoch==o->epoch&&atomic_load(&s_raw_rx_drops)==o->drops&&
++        (!o->collecting||(o->locked&&atomic_load(&s_collect_active)&&collect_transport_ok()));
+ }
+ static bool bench_ws(unsigned char c){return c==' '||c=='\t'||c=='\r'||c=='\n';}
+ static bool bench_echo(const char *line,size_t n,const char *cmd){
+@@ -1070,13 +1109,19 @@ static void bench_event(void *ctx,const char *name,int state,bool restored,int d
+     fflush(stdout);
+ }
+ bool elm_bench_raw_request(unsigned mode){
+-    if(mode<1||mode>6||!s_link_up||s_halt||!s_in_drive||s_explore_req||sched_safe_mode()||
+-       atomic_load(&s_raw_busy)||atomic_load(&s_raw_fenced))return false;
++    if(mode<1||mode>7||!s_link_up||s_halt||!s_in_drive||s_explore_req||sched_safe_mode()||
++       atomic_load(&s_raw_busy)||atomic_load(&s_raw_fenced)||atomic_load(&s_collect_active))return false;
++    if(mode==7){
++        uint64_t checked=0;
++        if(!obd_ble_bench_saved_identity()||!collect_stationary(bench_now(NULL),&checked))return false;
++    }
+     unsigned epoch=s_link_epoch,zero=0;
+     if(!epoch||epoch>UINT32_MAX/8)return false;
+     return atomic_compare_exchange_strong(&s_raw_ticket,&zero,(epoch<<3)|mode);
+ }
+-bool elm_bench_raw_busy(void){return atomic_load(&s_raw_busy);}
++bool elm_bench_collect_request(void){return elm_bench_raw_request(7);}
++bool elm_bench_collect_active(void){return atomic_load(&s_collect_active);}
++bool elm_bench_raw_busy(void){return atomic_load(&s_raw_busy)||atomic_load(&s_collect_active);}
+ bool elm_bench_raw_fenced(void){return atomic_load(&s_raw_fenced);}
+ int elm_bench_raw_status(void){return atomic_load(&s_raw_last_status);}
+ static void bench_raw_once(uint32_t ticket){
+@@ -1142,16 +1187,89 @@ static void bench_raw_once(uint32_t ticket){
+     atomic_store(&s_raw_busy,false);
+ }
+ 
++/* The gate is called by the existing OBD owner only. The stationary
++ * provider must be independent of this diagnostic channel. */
++static bool bench_collect_gate(void *ctx,vcs_gate_t *g){
++    bench_raw_owner_t *o=ctx;
++    uint64_t now=bench_now(NULL),checked=0;
++    bool stationary=collect_stationary(now,&checked);
++    bool connected=s_link_up&&obd_ble_connected();
++    *g=(vcs_gate_t){.now_ms=now,.permit_id=s_collect.permit_id,
++        .stationary_checked_ms=checked,.epoch=s_link_epoch,
++        .authorized=atomic_load(&s_collect_active)&&!s_halt,
++        .stationary=stationary,.safe=!sched_safe_mode()&&!s_explore_req&&!atomic_load(&s_raw_fenced),
++        .connected=connected,.verified_adapter=connected&&s_collect_adapter&&
++            obd_ble_bench_saved_identity()==s_collect_adapter,
++        .exclusive=o->locked,.ordinary_ready=o->locked&&s_in_drive&&o->epoch==s_link_epoch};
++    return true;
++}
++static bool bench_collect_sink(void *ctx,const uint8_t *p,size_t n){
++    return vcusb_publish(p,n,bench_active,ctx);
++}
++static void bench_collect_finish(vcs_state_t state){
++    /* All terminal paths stop ordinary polling too. An ambiguous open
++       channel retains the existing fresh-boot fence. */
++    s_halt=true;s_collect.state=state;s_collect.latest_valid=false;
++    memset(&s_collect.latest,0,sizeof s_collect.latest);
++    if(state==VCS_FENCED)atomic_store(&s_raw_fenced,true);
++    obd_ble_set_paused(true);
++    atomic_store(&s_raw_last_status,state==VCS_DONE?VR_OK:VR_STOP);
++    printf("OCM_COLLECT_LIVE_END state=%u batches=%lu attempts=%lu fenced=%u\n",
++           (unsigned)state,(unsigned long)s_collect.batches,(unsigned long)s_collect.attempts,
++           (unsigned)atomic_load(&s_raw_fenced));
++    fflush(stdout);
++    atomic_store(&s_collect_active,false);
++}
++static bool bench_collect_begin(unsigned epoch){
++    uint64_t now=bench_now(NULL),checked=0;
++    uint64_t adapter=obd_ble_bench_saved_identity();
++    if(epoch!=s_link_epoch||!s_link_up||s_halt||!s_in_drive||!adapter||
++       !collect_stationary(now,&checked)||sched_safe_mode()||s_explore_req)return false;
++    /* Once per boot: terminal state cannot be re-armed by a console START. */
++    uint64_t run=((uint64_t)esp_random()<<32)|esp_random();
++    if(!vcs_start(&s_collect,run,now,now+180000u,3,2,false))return false;
++    s_collect_adapter=adapter;
++    atomic_store(&s_collect_active,true);
++    return true;
++}
++static void bench_collect_step(bool ordinary_ready){
++    if(!atomic_load(&s_collect_active))return;
++    if(s_halt){vcs_stop(&s_collect);bench_collect_finish(s_collect.state);return;}
++    atomic_store(&s_raw_busy,true);
++    bench_raw_owner_t o={.epoch=s_link_epoch,.drops=atomic_load(&s_raw_rx_drops),.sync=true,.collecting=true};
++    if(ordinary_ready&&s_link_up&&s_in_drive)
++        o.locked=xSemaphoreTake(s_txn_lock,0)==pdTRUE;
++    vcs_ops_t ops={&o,bench_collect_gate,bench_collect_sink};
++    vlinker_raw_io_t raw={&o,bench_now,bench_active,bench_command,bench_event,bench_quiet,bench_reply_times};
++    vcs_state_t state=vcs_step(&s_collect,&ops,&raw,s_collect_scratch,3,s_collect_record,sizeof s_collect_record);
++    if(o.locked){s_cur_header[0]=0;xSemaphoreGive(s_txn_lock);}
++    if(state>=VCS_DONE)bench_collect_finish(state);
++    atomic_store(&s_raw_busy,false);
++}
++
+ static void obd_task(void *arg)
+ {
+     for (;;) {
+-        xEventGroupWaitBits(s_ev, LINK_UP_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
++        EventBits_t bits=xEventGroupWaitBits(s_ev,LINK_UP_BIT,pdTRUE,pdFALSE,
++            atomic_load(&s_collect_active)?pdMS_TO_TICKS(200):portMAX_DELAY);
++        if(atomic_load(&s_collect_active)){
++            if(s_halt||!collect_permission()||!(bits&LINK_UP_BIT)||!s_link_up){
++                bench_collect_step(false);
++                continue;
++            }
++            if(obd_ble_bench_saved_identity()!=s_collect_adapter){
++                bench_collect_finish(VCS_FENCED);continue;
++            }
++        }
+         vTaskDelay(pdMS_TO_TICKS(300));
+         if (s_halt) continue;                                     /* stopped for power-off: wait for elm_resume() */
+         if (s_explore_req && s_link_up) run_explore();
+ 
+-        if (!elm_initialise()) {
+-            if (s_link_up) {
++        uint32_t ordinary_epoch=s_link_epoch;
++        s_collect_ordinary_epoch=ordinary_epoch;
++        if (!elm_initialise()||(atomic_load(&s_collect_active)&&ordinary_epoch!=s_link_epoch)) {
++            if(atomic_load(&s_collect_active))bench_collect_step(false);
++            if (s_link_up&&!s_halt) {
+                 vTaskDelay(pdMS_TO_TICKS(s_explore_req ? 10 : 5000));
+                 if (s_link_up) xEventGroupSetBits(s_ev, LINK_UP_BIT);
+             }
+@@ -1212,6 +1330,14 @@ static void obd_task(void *arg)
+         s_in_drive = true;
+ 
+         while (s_link_up && !s_halt && !s_explore_req) {
++            if(atomic_load(&s_collect_active)){
++                if(ordinary_epoch!=s_link_epoch)break; /* reinitialize on fresh physical epoch */
++                sched_set_expected(poll_job,false);
++                bench_collect_step(true);
++                if(!atomic_load(&s_collect_active))break;
++                vTaskDelay(pdMS_TO_TICKS(100));
++                continue;
++            }
+             if(atomic_load(&s_raw_ticket)){
+                 atomic_store(&s_raw_busy,true);
+                 unsigned ticket=atomic_exchange(&s_raw_ticket,0);
+@@ -1219,6 +1345,12 @@ static void obd_task(void *arg)
+                     /* Exclusive owner before removing the pending ticket.
+                        Existing reinit resumes only after verified restore. */
+                     sched_set_expected(poll_job,false);
++                    if((ticket&7u)==7u){
++                        bool ok=bench_collect_begin(ticket>>3);
++                        atomic_store(&s_raw_busy,false);
++                        if(!ok){puts("OCM_COLLECT_REFUSED independent interlock or saved link missing");break;}
++                        continue;
++                    }
+                     bench_raw_once(ticket);
+                     break;
+                 }
+@@ -1362,6 +1494,7 @@ static void obd_task(void *arg)
+         }
+         end_drive(poll_job);                                       /* everything logged so far is on the card, files closed */
+         s_in_drive = false;
++        if(atomic_load(&s_collect_active)&&s_halt){vcs_stop(&s_collect);bench_collect_finish(s_collect.state);}
+         if (s_link_up && !s_halt) {
+             vTaskDelay(pdMS_TO_TICKS(s_explore_req ? 10 : 5000));  /* engine off: retry calmly until the ECU answers again */
+             if (s_link_up && !s_halt) xEventGroupSetBits(s_ev, LINK_UP_BIT);
+diff --git a/main/elm327.h b/main/elm327.h
+index 4302358..3a48399 100644
+--- a/main/elm327.h
++++ b/main/elm327.h
+@@ -50,6 +50,12 @@ void     elm_link_summary(char *out, size_t n);   /* "Link OK: polling 7E0" for
+ 
+ /* Local USB bench only: an explicit one-shot comparison queued to OBD owner. */
+ bool elm_bench_raw_request(unsigned mode); /* 1=raw, 2=fast, 3=route */
++/* R03: only a separately qualified independent stationary provider may
++ * override the weak fail-closed implementation. Clock is esp_timer ms.
++ * Never substitute cached OBD speed, USB user assertions or simulated data. */
++bool elm_bench_collect_stationary(uint64_t *checked_ms);
++bool elm_bench_collect_request(void);
++bool elm_bench_collect_active(void);
+ bool elm_bench_raw_busy(void);
+ bool elm_bench_raw_fenced(void);
+ int elm_bench_raw_status(void);
+diff --git a/main/headless_main.c b/main/headless_main.c
+index f9ca91d..6326581 100644
+--- a/main/headless_main.c
++++ b/main/headless_main.c
+@@ -5,6 +5,9 @@
+ #include <string.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdatomic.h>
++#include "esp_random.h"
++#include "vlinker_collect_usb.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "esp_log.h"
+@@ -28,6 +31,25 @@ app_status_t g_status;
+ SemaphoreHandle_t g_status_mutex;
+ static bool s_started, s_running;
+ static bool s_model_accepted;
++static _Atomic bool s_collect_sim_busy,s_collect_sim_cancel;
++int ocm_collect_replay_host(unsigned,uint64_t,vcs_persist_fn,void *);
++static bool sim_active(void *ctx){
++    (void)ctx;return atomic_load(&s_collect_sim_busy)&&!atomic_load(&s_collect_sim_cancel);
++}
++static bool sim_sink(void *ctx,const uint8_t *p,size_t n){
++    (void)ctx;return vcusb_publish(p,n,sim_active,NULL);
++}
++static void collect_sim_task(void *ctx){
++    (void)ctx;
++    uint64_t run=((uint64_t)esp_random()<<32)|esp_random();
++    int rc=run?ocm_collect_replay_host(0,run,sim_sink,NULL):1;
++    if(atomic_load(&s_collect_sim_cancel))rc=1;
++    printf("OCM_COLLECT_SIM_END rc=%d simulated_only=1 stack_free=%u\n",
++           rc,(unsigned)uxTaskGetStackHighWaterMark(NULL));
++    fflush(stdout);
++    atomic_store(&s_collect_sim_busy,false);
++    vTaskDelete(NULL);
++}
+ static unsigned s_raw_selftest_failures;
+ static void raw_selftests(void){
+     unsigned a=vlinker_raw_selftest(),b=vlinker_follow_selftest();
+@@ -41,7 +63,7 @@ int vag_device_elm_read(void);
+ int vag_device_tp20(void);
+ int vag_device_qualify(void);
+ static void vag_test(void) {
+-    if(s_started||s_running){puts("OCM_VAG_REFUSED offline test only");return;}
++    if(s_started||s_running||atomic_load(&s_collect_sim_busy)){puts("OCM_VAG_REFUSED offline test only");return;}
+     puts("OCM_VAG_TEST_BEGIN simulated_only=1");
+     unsigned failed=0;
+     failed+=vag_device_diag_core()!=0;
+@@ -102,7 +124,8 @@ static void selftest(void) {
+ static void help(void) {
+     puts("OCM_HEADLESS PR59 base=27547dc; USB 115200; no auto scan, no LCD/SD/Wi-Fi");
+     puts("OCM_VLINKER_RAW 14; guarded BA5176 V13 off route and 60ms idle window with proactive channel checks; production profile disabled");
+-    puts("Commands: START (read-only polling), YES/NO (pair offer), STOP, STATUS, SELFTEST, RAWSELFTEST, VAGTEST, RAWTEST, FASTTEST, TP20TEST, TP20IDLETEST, TP20ALLTEST, TP20ALLIDLE, MODEL EV, MODEL REV, HELP");
++    puts("OCM_COLLECT_R03 offline USB durable replay; live requires independent hardware interlock");
++    puts("Commands: COLLECTSIM, COLLECTLIVE, START (read-only polling), YES/NO (pair offer), STOP, STATUS, SELFTEST, RAWSELFTEST, VAGTEST, RAWTEST, FASTTEST, TP20TEST, TP20IDLETEST, TP20ALLTEST, TP20ALLIDLE, MODEL EV, MODEL REV, HELP");
+ }
+ extern void obd_ble_bench_scan_status(unsigned *,unsigned *,unsigned *,int *);
+ static void status_line(void) {
+@@ -117,10 +140,31 @@ static void status_line(void) {
+     printf("OCM_SCAN advertisements=%u target=%u parsed=%u target_rssi=%d\n",all,peer,valid,rssi);
+     printf("OCM_RAW_STATUS busy=%d fenced=%d last=%d selftest_failures=%u\n",
+         elm_bench_raw_busy(),elm_bench_raw_fenced(),elm_bench_raw_status(),s_raw_selftest_failures);
++    printf("OCM_COLLECT_STATUS live_active=%u sim_busy=%u\n",
++           (unsigned)elm_bench_collect_active(),(unsigned)atomic_load(&s_collect_sim_busy));
+     fflush(stdout);
+ }
+ static void command(const char *cmd) {
+-    if (!strcmp(cmd,"START")) {
++    if(!strncmp(cmd,"CACK ",5)||!strncmp(cmd,"CNACK ",6)){
++        if(!vcusb_ack_command(cmd))puts("OCM_COLLECT_ACK_IGNORED");
++    }else if(!strcmp(cmd,"COLLECTSIM")){
++        if(s_started||s_running||failures||s_raw_selftest_failures||!s_vag_accepted||
++           sched_safe_mode()||atomic_load(&s_collect_sim_busy)){
++            puts("OCM_COLLECT_REFUSED offline idle board and passing selftests required");return;
++        }
++        atomic_store(&s_collect_sim_cancel,false);
++        atomic_store(&s_collect_sim_busy,true);
++        if(xTaskCreate(collect_sim_task,"collect-sim",16384,NULL,4,NULL)!=pdPASS){
++            atomic_store(&s_collect_sim_busy,false);puts("OCM_COLLECT_REFUSED worker creation failed");return;
++        }
++        puts("OCM_COLLECT_SIM_QUEUED simulated_only=1");
++    }else if(!strcmp(cmd,"COLLECTLIVE")){
++        if(!s_started||!s_running||failures||s_raw_selftest_failures||!s_vag_accepted||
++           atomic_load(&s_collect_sim_busy)||!elm_bench_collect_request())
++            puts("OCM_COLLECT_REFUSED independent hardware interlock and qualified saved link required");
++        else puts("OCM_COLLECT_LIVE_QUEUED bounded two batches of three rounds");
++    }else if (!strcmp(cmd,"START")) {
++        if(atomic_load(&s_collect_sim_busy)){puts("OCM_REFUSED offline collector busy");return;}
+         if (failures||s_raw_selftest_failures||!s_vag_accepted) { puts("OCM_REFUSED selftest failed"); return; }
+         if(elm_bench_raw_busy()||elm_bench_raw_fenced()){
+             puts("OCM_REFUSED raw owner busy or recovery requires fresh boot");return;
+@@ -144,11 +188,12 @@ static void command(const char *cmd) {
+         else if(mode==1)puts("OCM_RAW_QUEUED one read-only comparison; no TP2.0");
+         else puts(mode>=5?"OCM_FOLLOW_QUEUED bounded 13-group read":mode==2?"OCM_FOLLOW_QUEUED fast control only":mode==4?"OCM_FOLLOW_QUEUED single stationary idle TP2.0 read":"OCM_FOLLOW_QUEUED single TP2.0 session/identity/read/close");
+     } else if (!strcmp(cmd,"RAWSELFTEST")) {
+-        if(s_running||elm_bench_raw_busy())puts("OCM_RAW_REFUSED stop polling first");
++        if(s_running||elm_bench_raw_busy()||atomic_load(&s_collect_sim_busy))puts("OCM_RAW_REFUSED stop polling first");
+         else{
+             raw_selftests();
+         }
+     } else if (!strcmp(cmd,"STOP")) {
++        atomic_store(&s_collect_sim_cancel,true);vcusb_cancel();
+         if (s_started) {
+             obd_ble_set_paused(true);
+             elm_request_stop();
+diff --git a/main/obd_ble.c b/main/obd_ble.c
+index 356bcf4..3eb35e5 100644
+--- a/main/obd_ble.c
++++ b/main/obd_ble.c
+@@ -863,6 +863,23 @@ int obd_ble_write(const uint8_t *data, size_t len)
+ 
+ bool obd_ble_connected(void) { return s_ready; }
+ 
++uint64_t obd_ble_bench_saved_identity(void){
++#if CONFIG_OBD_BLE_PAIR_CONFIRM
++    if(!s_ready||!s_have_saved||s_conn==BLE_HS_CONN_HANDLE_NONE||
++       esp_timer_get_time()<s_explore_until||ble_addr_cmp(&s_cur_addr,&s_saved_addr)!=0)return 0;
++    /* Pin full BLE address and address type for this authorized collection.
++       Recheck link/epoch at every transport boundary; no pairing action here. */
++    ble_addr_t a=s_cur_addr;
++    uint64_t id=((uint64_t)(a.type+1u)<<48);
++    for(unsigned i=0;i<6;i++)id|=(uint64_t)a.val[i]<<(8u*i);
++    if(!s_ready||!s_have_saved||s_conn==BLE_HS_CONN_HANDLE_NONE||
++       ble_addr_cmp(&a,&s_cur_addr)!=0||ble_addr_cmp(&a,&s_saved_addr)!=0)return 0;
++    return id;
++#else
++    return 0;
++#endif
++}
++
+ #if CONFIG_OBD_BLE_PAIR_CONFIRM
+ void obd_ble_explore(bool user)
+ {
+diff --git a/main/obd_ble.h b/main/obd_ble.h
+index 4139745..1c45800 100644
+--- a/main/obd_ble.h
++++ b/main/obd_ble.h
+@@ -10,6 +10,9 @@
+ 
+ esp_err_t obd_ble_start(void);
+ bool      obd_ble_connected(void);
++/* Bench collector: identity of the currently connected saved adapter,
++ * zero if unpaired, disconnected or pairing/search is open. Never exported. */
++uint64_t  obd_ble_bench_saved_identity(void);
+ /* Pause scanning (an existing link is never dropped); while paused, obd_ble_probe(ms) scans once for ms. */
+ void      obd_ble_set_paused(bool paused);
+ void      obd_ble_probe(uint32_t ms);
