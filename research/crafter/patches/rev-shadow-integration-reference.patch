@@ -1,0 +1,126 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 24598c2..072a246 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -77,7 +77,7 @@ idf_component_register(
+          "sched_mon.c" "reset_class.c"
+          "sys_mode.c"
+          "ml_infer.cpp"
+-         "rev_learn.c"
++         "rev_learn.c" "rev_crafter_shadow.c"
+          "rev_cal.c"
+          "rev_state.c"
+          "rev_task.c"
+diff --git a/main/headless_main.c b/main/headless_main.c
+index 6326581..c53ca5e 100644
+--- a/main/headless_main.c
++++ b/main/headless_main.c
+@@ -26,6 +26,8 @@
+ #include "rev_task.h"
+ #include "econ.h"
+ #include "vlinker_raw_test.h"
++#include "rev_crafter_shadow.h"
++#include <math.h>
+ 
+ app_status_t g_status;
+ SemaphoreHandle_t g_status_mutex;
+@@ -50,6 +52,30 @@ static void collect_sim_task(void *ctx){
+     atomic_store(&s_collect_sim_busy,false);
+     vTaskDelete(NULL);
+ }
++/* Explicit offline synthetic smoke test of the actual frozen encoder
++ * plus the original R.E.V read-out. Never touch the live learner. */
++static bool shadow_encode(void *ctx,const float *input,float *z){
++    (void)ctx;return ml_bench_rev_shadow_z(input,RCS_INPUT,z,REV_NF-1);
++}
++static void shadow_test(void){
++    if(s_started||s_running||atomic_load(&s_collect_sim_busy)||!s_model_accepted||
++       ml_model_active()!=ML_MODEL_REV||sched_safe_mode()){
++        puts("OCM_REV_SHADOW_REFUSED offline paused REV model required");return;
++    }
++    rcs_shadow_t *s=heap_caps_calloc(1,sizeof *s,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
++    if(!s){puts("OCM_REV_SHADOW_REFUSED insufficient PSRAM");return;}
++    rcs_window_t w;rcs_prepared_t p;
++    rcs_sim_window(&w,10000,7);
++    bool ok=rcs_shadow_init(s,1,1,RCS_SIMULATED)&&rcs_prepare(&w,&p)==RCS_OK;
++    float a[REV_NF-1],b[REV_NF-1];
++    if(ok)ok=shadow_encode(NULL,p.input,a)&&shadow_encode(NULL,p.input,b)&&
++        !memcmp(a,b,sizeof a)&&fabsf(p.mean_lph-1.47f)<0.001f;
++    if(ok)ok=rcs_shadow_train(s,&w,shadow_encode,NULL)==RCS_OK&&s->trained==1&&
++        s->fuel.n==1&&s->fuel.commits==0&&!rcs_shadow_freeze(s);
++    printf("OCM_REV_SHADOW_TEST rc=%u model=%s pairs=%u commits=%u synthetic_only=1 production_modified=0\n",
++           (unsigned)!ok,ml_model_version(ML_MODEL_REV),s->trained,(unsigned)s->fuel.commits);
++    heap_caps_free(s);fflush(stdout);
++}
+ static unsigned s_raw_selftest_failures;
+ static void raw_selftests(void){
+     unsigned a=vlinker_raw_selftest(),b=vlinker_follow_selftest();
+@@ -125,7 +151,7 @@ static void help(void) {
+     puts("OCM_HEADLESS PR59 base=27547dc; USB 115200; no auto scan, no LCD/SD/Wi-Fi");
+     puts("OCM_VLINKER_RAW 14; guarded BA5176 V13 off route and 60ms idle window with proactive channel checks; production profile disabled");
+     puts("OCM_COLLECT_R03 offline USB durable replay; live requires independent hardware interlock");
+-    puts("Commands: COLLECTSIM, COLLECTLIVE, START (read-only polling), YES/NO (pair offer), STOP, STATUS, SELFTEST, RAWSELFTEST, VAGTEST, RAWTEST, FASTTEST, TP20TEST, TP20IDLETEST, TP20ALLTEST, TP20ALLIDLE, MODEL EV, MODEL REV, HELP");
++    puts("Commands: REVSHADOWTEST, COLLECTSIM, COLLECTLIVE, START (read-only polling), YES/NO (pair offer), STOP, STATUS, SELFTEST, RAWSELFTEST, VAGTEST, RAWTEST, FASTTEST, TP20TEST, TP20IDLETEST, TP20ALLTEST, TP20ALLIDLE, MODEL EV, MODEL REV, HELP");
+ }
+ extern void obd_ble_bench_scan_status(unsigned *,unsigned *,unsigned *,int *);
+ static void status_line(void) {
+@@ -147,6 +173,8 @@ static void status_line(void) {
+ static void command(const char *cmd) {
+     if(!strncmp(cmd,"CACK ",5)||!strncmp(cmd,"CNACK ",6)){
+         if(!vcusb_ack_command(cmd))puts("OCM_COLLECT_ACK_IGNORED");
++    }else if(!strcmp(cmd,"REVSHADOWTEST")){
++        shadow_test();
+     }else if(!strcmp(cmd,"COLLECTSIM")){
+         if(s_started||s_running||failures||s_raw_selftest_failures||!s_vag_accepted||
+            sched_safe_mode()||atomic_load(&s_collect_sim_busy)){
+diff --git a/main/ml_infer.cpp b/main/ml_infer.cpp
+index aa40182..f3335da 100644
+--- a/main/ml_infer.cpp
++++ b/main/ml_infer.cpp
+@@ -521,6 +521,31 @@ extern "C" int ml_get_last_probs(float *out, int max)
+ 
+ static volatile int s_selftest_state = -1;           /* 1 exact, 0 differs, -1 not run (ml_selftest_state) */
+ 
++extern "C" bool ml_bench_rev_shadow_z(const float *input,size_t count,float *z,size_t z_count)
++{
++#if CONFIG_CARMIND_REV_ENABLE
++    if(!input||!z||count!=MLR_WINDOW*MLR_IN_CHANNELS||z_count!=MLR_Z_DIM||
++       !s_model_lock||!s_paused||s_selftest_state!=1||sched_safe_mode())return false;
++    memset(z,0,z_count*sizeof(float));
++    for(size_t i=0;i<count;i++)if(!std::isfinite(input[i])||fabsf(input[i])>32)return false;
++    if(xSemaphoreTake(s_model_lock,pdMS_TO_TICKS(1000))!=pdTRUE)return false;
++    bool ok=false;
++    if(s_model&&s_paused&&s_active==ML_MODEL_REV&&s_z_ok&&s_selftest_state==1&&!sched_safe_mode()){
++        dl::TensorBase *in=s_model->get_input(),*out=output(s_model,"z");
++        if(in&&out&&in->get_size()==(int)count&&out->get_size()==(int)z_count){
++            quantize_into(in,input,(int)count);
++            s_model->run();ok=true;
++            for(size_t i=0;i<z_count;i++){z[i]=value_at(out,(int)i);if(!std::isfinite(z[i]))ok=false;}
++        }
++    }
++    xSemaphoreGive(s_model_lock);
++    if(!ok)memset(z,0,z_count*sizeof(float));
++    return ok;
++#else
++    (void)input;(void)count;(void)z;(void)z_count;return false;
++#endif
++}
++
+ /* One timed run on the model's embedded test input. Caller holds the model lock. */
+ static uint32_t selftest(void)
+ {
+diff --git a/main/ml_infer.h b/main/ml_infer.h
+index 35a3aa7..cdac440 100644
+--- a/main/ml_infer.h
++++ b/main/ml_infer.h
+@@ -63,6 +63,10 @@ void ml_unload(void);
+ bool ml_load(void);
+ /* Pause without freeing: feeding, windows and inference stop, the model stays resident (no reload, no allocation). */
+ void ml_set_paused(bool paused);
++/* Local offline bench only: use the already loaded, paused R.E.V model
++ * to obtain its existing z features. No rev_pair, stats, NVS or output
++ * publication. Caller excludes all BLE/OBD and normal inference. */
++bool ml_bench_rev_shadow_z(const float *input,size_t count,float *z,size_t z_count);
+ 
+ typedef struct {
+     bool     ready;
