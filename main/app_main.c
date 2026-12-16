@@ -108,6 +108,10 @@ static void button_task(void *arg)
     int held_ms = 0;
     int64_t forget_prompt_until = 0;
     int64_t last_tap_ms = 0;
+#if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
+    int64_t crafter_double_ms = 0;
+    bool crafter_local_pending = false;
+#endif
     int64_t bad_since = 0, last_nag = -60000, last_check = 0;
     uint32_t auto_epoch = 0;           /* adapter connection the automatic search last ran for */
 #if !BOARD_MOSAICO && CONFIG_OBD_BLE_PAIR_CONFIRM
@@ -134,6 +138,22 @@ static void button_task(void *arg)
 #endif
         if (now_ms - last_check >= 1000) {
             last_check = now_ms;
+#if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
+            if (crafter_local_pending) {
+                bool busy, fenced;
+                int result;
+                elm_crafter_status(&busy, &fenced, &result);
+                STATUS_LOCK();
+                snprintf(g_status.prompt_text, sizeof g_status.prompt_text, "%s",
+                    busy ? "Crafter reading. Stay parked!" :
+                    fenced ? "Crafter stopped. Restart adapter." :
+                    result == 0 ? "Crafter read complete. SD check later." :
+                    "Crafter read unavailable.");
+                g_status.prompt_until_ms = now_ms + (busy ? 3000 : 12000);
+                STATUS_UNLOCK();
+                if (!busy) crafter_local_pending = false;
+            }
+#endif
             obd_ble_pair_poll();               /* a pairing question nobody answered in time: closed, nothing saved */
             STATUS_LOCK();
             bool ok = g_status.ble == BLE_ST_LOGGING && (OBD_HAS(&g_status.obd, F_rpm) || OBD_HAS(&g_status.obd, F_speed));
@@ -191,13 +211,38 @@ static void button_task(void *arg)
         held_ms = 0;
         set_hold(0, 0);
 
-        if (held < 1000 && now_ms - last_tap_ms < DOUBLE_MS) {
+#if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
+        /* A third deliberate short tap on a healthy link is a local parked
+         * confirmation. Never automatically invoke the active TP2.0 test. */
+        if (held < 1000 && crafter_double_ms && now_ms - crafter_double_ms < DOUBLE_MS) {
+            crafter_double_ms = 0;
+            last_tap_ms = 0;
+            STATUS_LOCK();
+            bool parked = g_status.ble == BLE_ST_LOGGING &&
+                OBD_HAS(&g_status.obd, F_speed) && g_status.obd.f[F_speed] == 0 &&
+                OBD_HAS(&g_status.obd, F_rpm) && g_status.obd.f[F_rpm] > 0;
+            STATUS_UNLOCK();
+            bool queued = parked && elm_crafter_request();
+            crafter_local_pending = queued;
+            STATUS_LOCK();
+            snprintf(g_status.prompt_text, sizeof g_status.prompt_text, "%s",
+                queued ? "Crafter reading. Stay parked!" : "Crafter: parked idle required.");
+            g_status.prompt_until_ms = now_ms + 5000;
+            STATUS_UNLOCK();
+            continue;
+        }
+        crafter_double_ms = 0;
+#endif
+        if (held < 1000 && last_tap_ms && now_ms - last_tap_ms < DOUBLE_MS) {
             /* double-click: search when the link is not working, else show what the link is doing */
             last_tap_ms = 0;
             STATUS_LOCK();
             bool ok = g_status.ble == BLE_ST_LOGGING && (OBD_HAS(&g_status.obd, F_rpm) || OBD_HAS(&g_status.obd, F_speed));
             STATUS_UNLOCK();
             if (ok) {
+#if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
+                if (!crafter_local_pending) crafter_double_ms = now_ms;
+#endif
                 char line[64];
                 elm_link_summary(line, sizeof line);
                 STATUS_LOCK();
@@ -227,6 +272,7 @@ static void button_task(void *arg)
                 handled = true;
             }
             if (!handled) display_next_page();
+            else last_tap_ms = 0;
         } else if (held >= 2000 && held < 8000) {
             power_off();
         } else if (held >= 8000) {

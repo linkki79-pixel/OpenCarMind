@@ -24,3 +24,12 @@ OBD task, board display, SD logger, USB authentication, or fuel learner.
 
 Host V14 selftests: raw_fail=0, follow_fail=0. Physical display hardware,
 memory margin, SD write, and USB retrieval require verification.
+
+R02: On the Waveshare display with a working ordinary link, three short
+BOOT taps (each separated by less than 450 ms) request the same parked
+read without USB. Operator must remain parked with the engine idling
+until the display reports completion. UI speed/engine checks are only
+an extra gate; V14's raw ECU and adapter checks remain unchanged. The
+ordinary single/double click and long hold behavior is retained. The
+result banner is transport status, not proof of durable SD persistence.
+No autonomous or moving TP2.0 collection has been enabled.
