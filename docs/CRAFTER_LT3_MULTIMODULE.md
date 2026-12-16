@@ -53,3 +53,23 @@ Next: resolve PTS906 physical route and measurement selectors from an
 authorized diagnostic definition or recorded stationary measurement.
 Validate paired requests, ECU identity, sensor units and freshness before
 adding a fixed read-only profile to the existing exclusive OBD owner.
+
+## Local vehicle evidence (2026-12-16)
+
+Four previous VCDS autoscan text files on SpeedGarage from July/September
+2026 agree on the installed B2 LT3 Park Assist module: software
+9064480256, hardware 0004460056, ASAM 3 769, ROD CRFT1_EPH_3_769.rod
+(with the VCDS unsupported-data marker). All four showed no faults
+at scan time. The scan proves logical reachability and identification,
+not a raw CAN route, selector, current health, sensor units, or permission
+to start polling. An additional public 2007 Crafter scan corroborates
+the same controller identity:
+https://mhhauto.com/Thread-VW-CRAFTER-2007-Start-ignition-switch-problem-after-ecu-replacement
+
+The local September scan also lists 91 engine, 92 transmission, 93
+immobilizer, 94 restraint, 95 ESP, 96 instruments, 99 ignition, 9A central
+locks, 9B driver door, 9C HVAC, B0 roof display, B1 upper console, B2
+park assist, B3 trailer, B4 central electronics, B6 steering wheel.
+A listed logical address alone is not proof of installation or response
+for every module. None is automatically mapped to the 2016 route pairs.
+No VIN, shop identifier, scan file or proprietary ROD copied into source.
