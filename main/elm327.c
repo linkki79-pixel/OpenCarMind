@@ -1477,21 +1477,66 @@ void elm_crafter_status(bool *busy,bool *fenced,int *status){
     *busy=atomic_load(&s_raw_busy)||atomic_load(&s_raw_ticket)!=0;
     *fenced=atomic_load(&s_raw_fenced);*status=atomic_load(&s_raw_last_status);
 }
+/* Compact durable raw rows. Candidate data only, no automatic decoding. */
+static void crafter_save_body(const vlinker_lt3_result_t *r,int64_t started){
+    if(!r->restored)return;
+    const size_t cap=512u+LT3_MAX_ROWS*210u;
+    char *j=malloc(cap);
+    if(!j)return;
+    int n=snprintf(j,cap,"{\"transport\":\"KWP_ISOTP\",\"candidate\":true,\"start_ms\":%lld,\"status\":%d,\"baseline\":%s,\"rows\":[",
+        (long long)started,r->status,r->baseline?"true":"false");
+    for(unsigned i=0;i<r->count&&n>0&&(size_t)n<cap;i++){
+        const vlinker_lt3_row_t *x=&r->rows[i];
+        n+=snprintf(j+n,cap-n,"%s[%u,%u,%u,%u,%u,%u,\"",i?",":"",x->request_id,x->response_id,x->service,x->selector,x->status,x->nrc);
+        for(unsigned k=0;k<x->len&&n>0&&(size_t)n<cap;k++)n+=snprintf(j+n,cap-n,"%02X",x->data[k]);
+        if(n>0&&(size_t)n<cap)n+=snprintf(j+n,cap-n,"\"]");
+    }
+    if(n>0&&(size_t)n<cap){
+        n+=snprintf(j+n,cap-n,"]}");
+        if(n>0&&(size_t)n<cap)sdlog_meta_set_json("crafter_lt3_r03",j);
+    }
+    free(j);
+}
+static void crafter_save_groups(const char *key,const vlinker_group_t *groups,unsigned count,int status,unsigned failed,int64_t started){
+    const size_t cap=512u+count*90u;
+    char *j=malloc(cap);
+    if(!j)return;
+    int n=snprintf(j,cap,"{\"transport\":\"TP2.0\",\"profile\":\"BA/5176\",\"candidate\":true,\"start_ms\":%lld,\"end_ms\":%lld,\"status\":%d,\"failed_group\":%u,\"groups\":[",
+        (long long)started,(long long)(esp_timer_get_time()/1000),status,failed);
+    for(unsigned i=0;i<count&&n>0&&(size_t)n<cap;i++){
+        n+=snprintf(j+n,cap-n,"%s{\"id\":%u,\"hex\":\"",i?",":"",groups[i].id);
+        for(unsigned k=0;k<sizeof groups[i].data&&n>0&&(size_t)n<cap;k++)n+=snprintf(j+n,cap-n,"%02X",groups[i].data[k]);
+        if(n>0&&(size_t)n<cap)n+=snprintf(j+n,cap-n,"\"}");
+    }
+    if(n>0&&(size_t)n<cap){
+        n+=snprintf(j+n,cap-n,"]}");
+        if(n>0&&(size_t)n<cap)sdlog_meta_set_json(key,j);
+    }
+    free(j);
+}
 OBD_COLD static void crafter_raw_once(unsigned epoch){
     vlinker_follow_result_t f={.status=VR_STOP};
+    vlinker_lt3_result_t *body=calloc(1,sizeof *body);
+    vlinker_extra_result_t *extra=calloc(1,sizeof *extra);
     bool restored=false;
     int64_t start_ms=esp_timer_get_time()/1000;
-    if(epoch==s_link_epoch&&custom_read_active()&&!sched_safe_mode()&&
+    if(body&&extra&&epoch==s_link_epoch&&custom_read_active()&&!sched_safe_mode()&&
        xSemaphoreTake(s_txn_lock,0)==pdTRUE){
         bench_raw_owner_t owner={.epoch=epoch,.drops=atomic_load(&s_raw_rx_drops),.sync=true};
         vlinker_raw_io_t io={&owner,bench_now,bench_active,bench_command,bench_event,bench_quiet,bench_reply_times};
-        f=vlinker_follow_all_run(&io,true);
-        restored=f.restored&&bench_active(&owner);
+        vlinker_lt3_collect_run(&io,body);
+        restored=body->restored&&bench_active(&owner);
+        if(restored){
+            crafter_save_body(body,start_ms);
+            sched_kick();
+            f=vlinker_follow_full_run(&io,true,extra);
+            restored=f.restored&&bench_active(&owner);
+        }
         if(!restored){s_halt=true;atomic_store(&s_raw_fenced,true);}
         s_cur_header[0]=0;
         xSemaphoreGive(s_txn_lock);
     }else{
-        /* No transaction begun; do not fence a healthy adapter. */
+        free(body);free(extra);
         atomic_store(&s_raw_last_status,VR_STOP);
         atomic_store(&s_raw_busy,false);
         return;
@@ -1499,24 +1544,12 @@ OBD_COLD static void crafter_raw_once(unsigned epoch){
     if(!restored){s_halt=true;atomic_store(&s_raw_fenced,true);obd_ble_set_paused(true);}
     int status=restored?f.status:VR_STOP;
     atomic_store(&s_raw_last_status,status);
-    ESP_LOGI(TAG,"Crafter parked group test: status=%d groups=%u restored=%d",status,f.groups_ok,restored);
-    /* Preserve raw application data with provenance. Do not feed any decoder,
-     * learning or live fuel estimate until independently validated. */
+    ESP_LOGI(TAG,"Crafter parked acquisition: status=%d engine=%u extras=%u body=%u/%u restored=%d",status,f.groups_ok,extra->groups_ok,body->positives,body->count,restored);
     if(restored&&status==VR_OK&&f.identity_ok&&f.channel_closed&&f.groups_ok==VLINKER_GROUP_COUNT){
-        char json[1536];
-        int n=snprintf(json,sizeof json,"{\"transport\":\"TP2.0\",\"profile\":\"BA/5176\",\"candidate\":true,\"start_ms\":%lld,\"end_ms\":%lld,\"groups\":[",
-                       (long long)start_ms,(long long)(esp_timer_get_time()/1000));
-        for(unsigned g=0;g<f.groups_ok&&n>0&&n<(int)sizeof json;g++){
-            n+=snprintf(json+n,sizeof json-n,"%s{\"id\":%u,\"hex\":\"",g?",":"",f.groups[g].id);
-            for(unsigned k=0;k<sizeof f.groups[g].data&&n>0&&n<(int)sizeof json;k++)
-                n+=snprintf(json+n,sizeof json-n,"%02X",f.groups[g].data[k]);
-            if(n>0&&n<(int)sizeof json)n+=snprintf(json+n,sizeof json-n,"\"}");
-        }
-        if(n>0&&n<(int)sizeof json){
-            n+=snprintf(json+n,sizeof json-n,"]}");
-            if(n>0&&n<(int)sizeof json)sdlog_meta_set_json("crafter_tp20_r01",json);
-        }
+        crafter_save_groups("crafter_tp20_r01",f.groups,f.groups_ok,status,0,start_ms);
+        crafter_save_groups("crafter_tp20_extra_r03",extra->groups,extra->groups_ok,extra->status,extra->failed_group,start_ms);
     }
+    free(body);free(extra);
     atomic_store(&s_raw_busy,false);
 }
 #endif

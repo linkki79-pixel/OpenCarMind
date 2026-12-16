@@ -54,3 +54,27 @@ vlinker_follow_result_t vlinker_follow_idle_run(const vlinker_raw_io_t *io);
 /* One bounded read of the 13 statically audited BA/5176 groups. */
 vlinker_follow_result_t vlinker_follow_all_run(const vlinker_raw_io_t *io,bool idle);
 unsigned vlinker_follow_selftest(void);
+
+// R03 parked acquisition: fixed ordinary measurement groups and known LT3 routes.
+// Never driven automatically. Result storage supplied by caller, not by OBD stack.
+#define VLINKER_EXTRA_COUNT 70u
+typedef struct {
+    unsigned groups_ok, failed_group;
+    int status;
+    vlinker_group_t groups[VLINKER_EXTRA_COUNT];
+} vlinker_extra_result_t;
+vlinker_follow_result_t vlinker_follow_full_run(const vlinker_raw_io_t *,bool idle,vlinker_extra_result_t *);
+#define LT3_MAX_ROWS 48u
+#define LT3_MAX_DATA 64u
+typedef struct {
+    uint16_t request_id, response_id;
+    uint8_t service,selector,len,nrc,status;
+    uint8_t data[LT3_MAX_DATA];
+} vlinker_lt3_row_t;
+typedef struct {
+    unsigned count, positives;
+    bool restored, baseline;
+    int status;
+    vlinker_lt3_row_t rows[LT3_MAX_ROWS];
+} vlinker_lt3_result_t;
+void vlinker_lt3_collect_run(const vlinker_raw_io_t *,vlinker_lt3_result_t *);
