@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include "vlinker_raw_test.h"
 #include "ml_infer.h"
 #include "rev_task.h"
