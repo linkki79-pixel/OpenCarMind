@@ -61,15 +61,14 @@ EXT_RAM_BSS_ATTR static pattern_model_t s_pattern;      /* ~12 KB, in PSRAM */
 static bool s_pattern_loaded;
 #define PATTERNS_PATH SDLOG_DIR "/patterns.json"
 
-/* ESP-Mosaico field fix (2.1.1): the helpers that run once per connection keep their buffers off the obd task's stack
-   while it polls. Inlined into obd_task they made its frame 5,104 B of the 8,192 B stack, and the first row of a boot then
-   called pattern_model_from_json (4,016 B more): the stack overflow in the field core dump. tools/stack_check.py checks it. */
-#define OBD_STACK 8192
+/* Keep one-shot OBD buffers out of the long-lived polling frame. The S3
+ * Crafter path also needs room for its metadata/file and diesel helpers. */
 #if BOARD_MOSAICO
-#define OBD_COLD __attribute__((noinline, cold))
+#define OBD_STACK 8192
 #else
-#define OBD_COLD
+#define OBD_STACK 12288
 #endif
+#define OBD_COLD __attribute__((noinline, cold))
 /* the attribute goes on these declarations, so the definitions below read as before */
 OBD_COLD static void pattern_load(void);
 OBD_COLD static void pattern_save(void);
@@ -86,12 +85,8 @@ static void pattern_load(void)
 {
     EXT_RAM_BSS_ATTR static char buf[12288];
     pattern_init(&s_pattern);
-#if BOARD_MOSAICO
-    /* parsed in place (PSRAM): pattern_model_from_json keeps a 3.5 KB copy of the model on the caller's stack */
+    /* Parse in PSRAM, without a model-sized temporary on the OBD stack. */
     if (sdlog_load_text(PATTERNS_PATH, buf, sizeof buf) && pattern_model_load_json(&s_pattern, buf))
-#else
-    if (sdlog_load_text(PATTERNS_PATH, buf, sizeof buf) && pattern_model_from_json(&s_pattern, buf))
-#endif
         ESP_LOGI(TAG, "pattern model loaded: %u centroids, %lu windows", s_pattern.used, (unsigned long)s_pattern.n_windows);
     else ESP_LOGI(TAG, "pattern model: starting fresh");
     s_pattern_loaded = true;
@@ -1300,6 +1295,8 @@ static void obd_task(void *arg)
             continue;
         }
 
+        ESP_LOGI(TAG, "OBD initialized, stack free minimum: %u B of %u B",
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL), OBD_STACK);
         s_in_drive = true;                                /* from here the model must not change (usb_door refuses MODEL SET) */
         /* Build the polling lists from what the ECU supports. */
         uint8_t fast[32], slow[160], raw[160];

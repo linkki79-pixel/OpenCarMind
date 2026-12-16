@@ -1,5 +1,4 @@
-/* pattern_model_load_json (pattern.h), ESP-Mosaico only (main/CMakeLists.txt), so the S3 image keeps pattern.c as it is.
-   The same layout as pattern_model_to_json writes, parsed straight into the model. */
+/* Parse the same layout as pattern_model_to_json writes directly into the model. */
 #include <string.h>
 #include <stdlib.h>
 #include "pattern.h"

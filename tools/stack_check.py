@@ -3,7 +3,9 @@
 
 Build with CONFIG_OCM_STACK_USAGE=y (main is compiled with -fstack-usage -fcallgraph-info=su), then:
 
-    tools/stack_check.py <build_dir>
+    tools/stack_check.py <build_dir> [--esp32s3]
+
+For the Waveshare ESP32-S3 build use --esp32s3; only its OBD task is tracked here.
 
 For each task below it adds up the frames of the deepest call path inside main (the .ci files) and adds a fixed
 allowance for what main calls in ESP-IDF, the C library and the BLE host, which have no .ci file (printf with floats,
@@ -67,22 +69,25 @@ def worst_path(size, edges, root):
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 2 and (len(sys.argv) != 3 or sys.argv[2] != "--esp32s3"):
         print(__doc__)
         return 2
     size, edges = load(sys.argv[1])
     if not size:
         print("no .ci files: build with CONFIG_OCM_STACK_USAGE=y")
         return 2
+    s3 = len(sys.argv) == 3
+    tasks = [("obd_task", 12288, 2048)] if s3 else TASKS  # elm327.c OBD_STACK
+    margin = 1024 if s3 else MARGIN
     bad = 0
-    for root, stack, extra in TASKS:
+    for root, stack, extra in tasks:
         if root not in size:
             print("%-11s not found" % root)
             bad += 1
             continue
         total, path = worst_path(size, edges, root)
         need = total + extra
-        ok = need + MARGIN <= stack
+        ok = need + margin <= stack
         bad += not ok
         print("%-11s %5d B in main + %d B allowance = %5d of %5d B: %s" % (root, total, extra, need, stack, "ok" if ok else "TOO CLOSE"))
         print("            " + " > ".join("%s(%s)" % (p, size.get(p, "?")) for p in path))
