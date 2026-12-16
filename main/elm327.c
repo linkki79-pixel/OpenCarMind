@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <stdint.h>
+#include "vlinker_raw_test.h"
 #include "ml_infer.h"
 #include "rev_task.h"
 #include "rev_diesel.h"
@@ -48,6 +49,12 @@ static volatile bool        s_halt;        /* the user asked to stop (BOOT held 
 static volatile bool        s_in_drive;    /* the poll loop is running */
 #define ECU_QUIET_US        (15 * 1000000LL)   /* no answer for this long ends the drive (ignition off) */
 static SemaphoreHandle_t    s_txn_lock;
+#if !BOARD_MOSAICO
+/* Explicit, bounded V14 stationary qualification; not continuous driving or passive CAN capture. */
+static _Atomic unsigned s_raw_ticket,s_raw_rx_drops;
+static _Atomic bool s_raw_busy,s_raw_fenced;
+static _Atomic int s_raw_last_status=-1;
+#endif
 
 /* ------------------------------------------------------------------ field table */
 typedef struct {
@@ -66,7 +73,7 @@ static bool s_pattern_loaded;
 #if BOARD_MOSAICO
 #define OBD_STACK 8192
 #else
-#define OBD_STACK 12288
+#define OBD_STACK 16384
 #endif
 #define OBD_COLD __attribute__((noinline, cold))
 /* the attribute goes on these declarations, so the definitions below read as before */
@@ -204,7 +211,12 @@ static void json_clean(char *dst, size_t n, const char *src)
 /* ------------------------------------------------------------------ transport glue */
 void elm_rx_bytes(const uint8_t *data, size_t len)
 {
+    #if !BOARD_MOSAICO
+    if (s_rx && xStreamBufferSend(s_rx, data, len, 0)!=len)
+        atomic_fetch_add(&s_raw_rx_drops,1);
+#else
     if (s_rx) xStreamBufferSend(s_rx, data, len, 0);
+#endif
 }
 
 void elm_link_changed(bool up)
@@ -226,6 +238,9 @@ static bool obd_link_current(void)
 int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_ms)
 {
     if(!cmd||!resp||!resp_sz)return -1;
+#if !BOARD_MOSAICO
+    if(atomic_load(&s_raw_fenced))return -2;
+#endif
     resp[0]=0;
     if (!obd_link_current()) return -2;
     /* bounded: one transaction holds the lock for at most timeout_ms, so waiting longer than that means it is stuck */
@@ -233,7 +248,11 @@ int elm_transact(const char *cmd, char *resp, size_t resp_sz, uint32_t timeout_m
         ESP_LOGW(TAG, "ELM busy, '%s' skipped", cmd);
         return -1;
     }
-    if(!obd_link_current()){
+    if(!obd_link_current()
+#if !BOARD_MOSAICO
+       ||atomic_load(&s_raw_fenced)
+#endif
+       ){
         xSemaphoreGive(s_txn_lock);
         return -2;
     }
@@ -1152,6 +1171,9 @@ bool elm_user_stopped(void) { return s_user_stop; }
 
 void elm_resume(void)
 {
+#if !BOARD_MOSAICO
+    if(atomic_load(&s_raw_fenced))return;
+#endif
 #if BOARD_MOSAICO
     if (s_user_stop) return;           /* stopped by the user: only Start logging (or a restart) brings the link back */
 #endif
@@ -1277,6 +1299,227 @@ static void run_explore(void)
     s_exploring = false;
 }
 
+#if !BOARD_MOSAICO
+typedef struct { uint32_t epoch; unsigned drops; bool sync;
+    uint64_t first_line_ms,last_line_ms,last_data_ms;bool have_times; } bench_raw_owner_t;
+static uint64_t bench_now(void *ctx){
+    (void)ctx;return (uint64_t)(esp_timer_get_time()/1000);
+}
+static bool bench_active(void *ctx){
+    bench_raw_owner_t *o=ctx;
+    return o->sync && atomic_load(&s_raw_busy)&&!s_halt&&s_link_up&&
+        !s_explore_req&&!s_adapter_reinit&&!sched_safe_mode()&&s_link_epoch==o->epoch&&atomic_load(&s_raw_rx_drops)==o->drops;
+}
+static bool bench_ws(unsigned char c){return c==' '||c=='\t'||c=='\r'||c=='\n';}
+static bool bench_echo(const char *line,size_t n,const char *cmd){
+    size_t i=0,k=0;
+    while(i<n||cmd[k]){
+        while(i<n&&(line[i]==' '||line[i]=='\t'))i++;
+        while(cmd[k]==' '||cmd[k]=='\t')k++;
+        if(i==n||!cmd[k])return i==n&&!cmd[k];
+        if(toupper((unsigned char)line[i++])!=toupper((unsigned char)cmd[k++]))return false;
+    }
+    return true;
+}
+/* Strict independent prompt owner. No reset of RX to hide stale frames.
+   Times refer to task-visible delivery, never the CAN wire or BLE air. */
+static bool bench_command(void *ctx,const char *cmd,char *out,size_t cap,uint64_t end){
+    bench_raw_owner_t *o=ctx;
+    char raw[1024],send[48];size_t used=0,line_start=0;
+    int64_t start=esp_timer_get_time(),first=-1,prompt=-1,last_line=-1,first_line_us=-1,last_data=-1;
+    bool got=false,ok=true;
+    o->have_times=false;
+    if(!bench_active(o)||bench_now(NULL)>=end||!cap)return false;
+    out[0]=0;
+    unsigned stale=0;
+    uint8_t bytes[64];
+    for(size_t n;(n=xStreamBufferReceive(s_rx,bytes,sizeof bytes,0))!=0;){
+        stale+=(unsigned)n;
+        if(stale>2048){ok=false;break;}
+        for(size_t i=0;i<n;i++)if(!bench_ws(bytes[i]))ok=false;
+        if(!ok||!bench_active(o)||bench_now(NULL)>=end)break;
+    }
+    int n=snprintf(send,sizeof send,"%s\r",cmd);
+    if(!ok||n<=0||n>=(int)sizeof send||!bench_active(o)||bench_now(NULL)>=end)goto fail;
+    start=esp_timer_get_time();
+    if(obd_ble_write((const uint8_t*)send,(size_t)n,o->epoch)!=0)goto fail;
+    while(bench_active(o)&&bench_now(NULL)<end&&!got){
+        size_t count=xStreamBufferReceive(s_rx,bytes,sizeof bytes,pdMS_TO_TICKS(10));
+        int64_t observed=esp_timer_get_time();
+        if(count&&first<0)first=observed;
+        for(size_t i=0;i<count;i++){
+            unsigned char c=bytes[i];
+            if(got){if(!bench_ws(c))ok=false;continue;}
+            if(c=='>'){got=true;prompt=observed;break;}
+            if(!bench_ws(c)&&(c<32||c>126))ok=false;
+            if(used+1>=sizeof raw){ok=false;break;}
+            if((c=='\r'||c=='\n')&&used&&!bench_ws((unsigned char)raw[used-1])){
+                last_line=observed;
+                if(first_line_us<0)first_line_us=observed;
+                size_t a=line_start;
+                while(a<used&&bench_ws((unsigned char)raw[a]))a++;
+                /* Only timestamp candidate TP data frames, never trailing A3.
+                   The strict parser independently checks ID, DLC and payload. */
+                if(used-a>=6&&!memcmp(raw+a,"3CA",3)&&
+                   raw[a+3]>='1'&&raw[a+3]<='8'&&
+                   raw[a+4]>='0'&&raw[a+4]<='3'&&
+                   used-a==4u+2u*(unsigned)(raw[a+3]-'0'))last_data=observed;
+            }
+            raw[used++]=(char)c;
+            if(c=='\r'||c=='\n')line_start=used;
+        }
+        /* The rest of the same received chunk after prompt must be empty.
+           The loop below also checks bytes arriving before lock release. */
+        if(got){
+            bool seen=false;
+            for(size_t i=0;i<count;i++){
+                if(seen&&!bench_ws(bytes[i]))ok=false;
+                if(bytes[i]=='>')seen=true;
+            }
+        }
+        if(!ok)break;
+    }
+    if(!ok||!got||!bench_active(o)||bench_now(NULL)>end)goto fail;
+    for(size_t n2;(n2=xStreamBufferReceive(s_rx,bytes,sizeof bytes,0))!=0;){
+        stale+=(unsigned)n2;if(stale>2048)goto fail;
+        for(size_t i=0;i<n2;i++)if(!bench_ws(bytes[i]))goto fail;
+        if(!bench_active(o)||bench_now(NULL)>end)goto fail;
+    }
+    raw[used]=0;
+    size_t z=0;bool first_line=true;
+    for(size_t a=0;a<used;){
+        size_t b=a;while(b<used&&raw[b]!='\r'&&raw[b]!='\n')b++;
+        size_t e=b;while(a<e&&bench_ws((unsigned char)raw[a]))a++;
+        while(e>a&&bench_ws((unsigned char)raw[e-1]))e--;
+        if(e>a){
+            bool echo=first_line&&bench_echo(raw+a,e-a,cmd);
+            first_line=false;
+            if(!echo){
+                size_t len=e-a;
+                if(z+(z?1u:0u)+len>=cap)goto fail;
+                if(z)out[z++]='\n';
+                memcpy(out+z,raw+a,len);z+=len;
+            }
+        }
+        a=b<used?b+1:b;
+    }
+    if(!z)goto fail;
+    out[z]=0;
+    if(first_line_us>=0&&last_line>=first_line_us){
+        o->first_line_ms=(uint64_t)(first_line_us/1000);
+        o->last_line_ms=(uint64_t)(last_line/1000);o->last_data_ms=last_data<0?0:(uint64_t)(last_data/1000);o->have_times=true;
+    }
+    /* Reply text is bounded. Only fixed adapter/ordinary OBD commands
+       are emitted by the pure C state machine; no VIN requests. */
+    printf("OCM_RAW_CMD cmd=%s reply=%s first_read_us=%lld last_line_us=%lld last_data_us=%lld prompt_us=%lld wire=0\n",
+           cmd,out,(long long)(first<0?-1:first-start),
+           (long long)(last_line<0?-1:last_line-start),(long long)(last_data<0?-1:last_data-start),(long long)(prompt-start));
+    sched_kick();
+    return bench_active(o);
+fail:
+    o->sync=false;
+    printf("OCM_RAW_CMD_FAIL cmd=%s bytes=%u prompt=%d wire=0\n",cmd,(unsigned)used,got);
+    sched_kick();
+    return false;
+}
+/* Wait on the same RX stream while the OBD task holds the transaction lock.
+   Any unsolicited byte, STOP, link change, overflow, or safe-mode request
+   aborts without sending C0. Never feed an adapter command during silence. */
+static bool bench_reply_times(void *ctx,uint64_t *first,uint64_t *last,uint64_t *data_last){
+    bench_raw_owner_t *o=ctx;
+    if(!o->have_times||!bench_active(o))return false;
+    *first=o->first_line_ms;*last=o->last_line_ms;*data_last=o->last_data_ms;return true;
+}
+static bool bench_quiet(void *ctx,uint64_t until){
+    bench_raw_owner_t *o=ctx;
+    const uint64_t start=bench_now(NULL);
+    uint8_t bytes[64];
+    if(!bench_active(o)||until<=start||until-start>15000)return false;
+    printf("OCM_QUIET_BEGIN target_ms=%llu local_only=1\n",(unsigned long long)(until-start));
+    fflush(stdout);
+    while(bench_active(o)&&!s_explore_req&&!sched_safe_mode()){
+        uint64_t now=bench_now(NULL);
+        if(now>=until){
+            if(xStreamBufferReceive(s_rx,bytes,sizeof bytes,0)!=0)break;
+            if(!bench_active(o)||s_explore_req||sched_safe_mode())break;
+            printf("OCM_QUIET_END elapsed_ms=%llu local_only=1\n",(unsigned long long)(now-start));
+            fflush(stdout);
+            return true;
+        }
+        TickType_t wait=pdMS_TO_TICKS(20);
+        if(!wait)wait=1;
+        if(xStreamBufferReceive(s_rx,bytes,sizeof bytes,wait)!=0)break;
+        sched_kick();
+    }
+    o->sync=false;
+    printf("OCM_QUIET_ABORT elapsed_ms=%llu\n",(unsigned long long)(bench_now(NULL)-start));
+    fflush(stdout);
+    return false;
+}
+static void bench_event(void *ctx,const char *name,int state,bool restored,int dlc){
+    (void)ctx;
+    printf("OCM_RAW_ARM name=%s status=%d restored=%d rx_dlc=%d wire=0\n",name,state,restored,dlc);
+    fflush(stdout);
+}
+
+/* Require one explicitly authorized parked test on the current ordinary OBD link.
+ * V14 itself verifies exact vLinker FS identity, BA/5176 identity, speed zero
+ * and idle RPM before entering the fixed TP2.0 read sequence. This is not
+ * R03 continuous collection, and must only be invoked on a stationary vehicle. */
+bool elm_crafter_request(void){
+    if(!s_in_drive||!custom_read_active()||sched_safe_mode()||
+       atomic_load(&s_raw_busy)||atomic_load(&s_raw_fenced)||!sdlog_ok())return false;
+    unsigned epoch=s_link_epoch,zero=0;
+    return epoch&&atomic_compare_exchange_strong(&s_raw_ticket,&zero,epoch);
+}
+void elm_crafter_status(bool *busy,bool *fenced,int *status){
+    *busy=atomic_load(&s_raw_busy)||atomic_load(&s_raw_ticket)!=0;
+    *fenced=atomic_load(&s_raw_fenced);*status=atomic_load(&s_raw_last_status);
+}
+OBD_COLD static void crafter_raw_once(unsigned epoch){
+    vlinker_follow_result_t f={.status=VR_STOP};
+    bool restored=false;
+    int64_t start_ms=esp_timer_get_time()/1000;
+    if(epoch==s_link_epoch&&custom_read_active()&&!sched_safe_mode()&&
+       xSemaphoreTake(s_txn_lock,0)==pdTRUE){
+        bench_raw_owner_t owner={.epoch=epoch,.drops=atomic_load(&s_raw_rx_drops),.sync=true};
+        vlinker_raw_io_t io={&owner,bench_now,bench_active,bench_command,bench_event,bench_quiet,bench_reply_times};
+        f=vlinker_follow_all_run(&io,true);
+        restored=f.restored&&bench_active(&owner);
+        if(!restored){s_halt=true;atomic_store(&s_raw_fenced,true);}
+        s_cur_header[0]=0;
+        xSemaphoreGive(s_txn_lock);
+    }else{
+        /* No transaction begun; do not fence a healthy adapter. */
+        atomic_store(&s_raw_last_status,VR_STOP);
+        atomic_store(&s_raw_busy,false);
+        return;
+    }
+    if(!restored){s_halt=true;atomic_store(&s_raw_fenced,true);obd_ble_set_paused(true);}
+    int status=restored?f.status:VR_STOP;
+    atomic_store(&s_raw_last_status,status);
+    ESP_LOGI(TAG,"Crafter parked group test: status=%d groups=%u restored=%d",status,f.groups_ok,restored);
+    /* Preserve raw application data with provenance. Do not feed any decoder,
+     * learning or live fuel estimate until independently validated. */
+    if(restored&&status==VR_OK&&f.identity_ok&&f.channel_closed&&f.groups_ok==VLINKER_GROUP_COUNT){
+        char json[1536];
+        int n=snprintf(json,sizeof json,"{\"transport\":\"TP2.0\",\"profile\":\"BA/5176\",\"candidate\":true,\"start_ms\":%lld,\"end_ms\":%lld,\"groups\":[",
+                       (long long)start_ms,(long long)(esp_timer_get_time()/1000));
+        for(unsigned g=0;g<f.groups_ok&&n>0&&n<(int)sizeof json;g++){
+            n+=snprintf(json+n,sizeof json-n,"%s{\"id\":%u,\"hex\":\"",g?",":"",f.groups[g].id);
+            for(unsigned k=0;k<sizeof f.groups[g].data&&n>0&&n<(int)sizeof json;k++)
+                n+=snprintf(json+n,sizeof json-n,"%02X",f.groups[g].data[k]);
+            if(n>0&&n<(int)sizeof json)n+=snprintf(json+n,sizeof json-n,"\"}");
+        }
+        if(n>0&&n<(int)sizeof json){
+            n+=snprintf(json+n,sizeof json-n,"]}");
+            if(n>0&&n<(int)sizeof json)sdlog_meta_set_json("crafter_tp20_r01",json);
+        }
+    }
+    atomic_store(&s_raw_busy,false);
+}
+#endif
+
 static void obd_task(void *arg)
 {
     for (;;) {
@@ -1372,6 +1615,18 @@ static void obd_task(void *arg)
         s_in_drive = true;
 
         while (s_link_up && drive_epoch==s_link_epoch && !s_halt && !s_explore_req) {
+#if !BOARD_MOSAICO
+            if(last_row_us>0&&atomic_load(&s_raw_ticket)){
+                atomic_store(&s_raw_busy,true);
+                unsigned ticket=atomic_exchange(&s_raw_ticket,0);
+                if(ticket){
+                    sched_set_expected(poll_job,false);
+                    crafter_raw_once(ticket);
+                    break; /* close the session and perform ordinary initialisation again */
+                }
+                atomic_store(&s_raw_busy,false);
+            }
+#endif
             sched_begin(poll_job);
             if (strcmp(s_cur_header, s_poll_header) != 0) set_header(s_poll_header);   /* the DTC read below goes to every computer */
             s_cycle_fields[0]=s_cycle_fields[1]=0;
@@ -1630,6 +1885,9 @@ static void obd_task(void *arg)
             if (s_resp_count && gap > 50) gap = 50;      /* replies come back at once; nothing to wait for between cycles */
             vTaskDelay(pdMS_TO_TICKS(gap));
         }
+        #if !BOARD_MOSAICO
+        atomic_store(&s_raw_ticket,0);
+#endif
         end_drive(poll_job);                                       /* everything logged so far is on the card, files closed */
         s_in_drive = false;
         if (s_link_up && !s_halt) {

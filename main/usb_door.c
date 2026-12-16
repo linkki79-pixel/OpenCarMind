@@ -33,6 +33,9 @@
 #include "usb_door.h"
 #include "uploader.h"
 #include "elm327.h"
+#if !BOARD_MOSAICO
+#include "vlinker_raw_test.h"
+#endif
 #include "wifi_creds.h"
 #if BOARD_MOSAICO
 #include "wifi_sync.h"
@@ -354,6 +357,20 @@ static void handle(char *line, char *buf, char *b64)
     if ((!s_authed && !s_pair_only) || t - s_last_ms > SESSION_IDLE_MS) { s_authed = s_pair_only = false; reply("ERR not authenticated"); return; }
     if (!s_authed && strcmp(cmd, "PAIR")) { reply("ERR pair this computer first: the screen code only allows PAIR"); return; }
     s_last_ms = t;
+#if !BOARD_MOSAICO
+    /* Authentication is mandatory; only this explicit parked test request
+     * is queued to the existing OBD task while ordinary logging is active. */
+    if (!strcmp(cmd,"CRAFTER-STATUS")) {
+        bool busy,fenced; int status;
+        elm_crafter_status(&busy,&fenced,&status);
+        reply("OK CRAFTER-STATUS busy=%d fenced=%d status=%d",busy,fenced,status);return;
+    }
+    if (!strcmp(cmd,"CRAFTER-READ")) {
+        if(!a1||strcmp(a1,"PARKED")||a2){reply("ERR explicit PARKED confirmation required");return;}
+        if(!elm_crafter_request()){reply("ERR not ready for parked Crafter read");return;}
+        reply("OK CRAFTER-READ queued");return;
+    }
+#endif
 #if BOARD_MOSAICO
     const char *no = os_refusal(OS_SVC_DOOR);           /* "the car link is up" while connecting or logging, as before */
     if (no) { reply("ERR busy: %s, try again when parked", no); return; }

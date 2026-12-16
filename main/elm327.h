@@ -47,3 +47,9 @@ bool     elm_link_is_up(void);
 int64_t  elm_link_up_ms(void);   /* esp_timer ms when the current link came up, -1 when down */
 uint32_t elm_link_epoch(void);   /* +1 at every adapter link-up: the automatic search runs once per connection */
 void     elm_link_summary(char *out, size_t n);   /* "Link OK: polling 7E0" for the double-click status line */
+
+/* S3 parked research, one explicit authenticated USB request; no continuous CAN monitor. */
+#if CONFIG_IDF_TARGET_ESP32S3
+bool elm_crafter_request(void);
+void elm_crafter_status(bool *busy,bool *fenced,int *status);
+#endif
