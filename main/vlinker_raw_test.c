@@ -789,6 +789,18 @@ static const lt3_route_t lt3_routes[]={
     {0x73b,0x4fb,1,{0x01}},
     {0x739,0x4f9,1,{0x01}},
     {0x72e,0x4ee,2,{0x01,0x02}},
+    /* R06: local ODIS static candidates, only after installed modules above.
+       Identity reply and existing stationary guard are mandatory. */
+    {0x7e1,0x7e9,2,{0x02,0x03}}, /* ASG906 */
+    {0x784,0x785,2,{0x01,0x02}}, /* ESP906 */
+    {0x4e0,0x5ff,2,{0x04,0x28}}, /* EZS_LT3: odometer and voltage only */
+    {0x6c8,0x4e8,2,{0x20,0x21}}, /* TF906 */
+    {0x667,0x4e7,2,{0x02,0xa0}}, /* DBE906 */
+    {0x6a5,0x4e5,1,{0x02}},      /* OBF906 */
+    {0x730,0x4f0,2,{0x03,0x05}}, /* AAG169 */
+    {0x662,0x4e2,3,{0x20,0x22,0x26}}, /* SAM906 */
+    {0x792,0x793,2,{0x03,0x07}}, /* MRM906 */
+
 };
 static bool lt3_header(job_t *j,const char *prefix,unsigned id,uint64_t end){
     char cmd[20];snprintf(cmd,sizeof cmd,"%s%03X",prefix,id);
@@ -855,7 +867,7 @@ void vlinker_lt3_collect_guarded_run(const vlinker_raw_io_t *io,vlinker_lt3_resu
                 if(v==VR_INVALID||v==VR_STOP){out->status=v;bad=true;break;}
                 /* If default session refused explicitly, use only the ODIS-defined
                    extended session, and return to normal before another ECU. */
-                if(k==0&&v==VR_NO_DATA&&(out->rows[out->count-1].nrc==0x7e||out->rows[out->count-1].nrc==0x7f||out->rows[out->count-1].nrc==0x80)){
+                if(i<6&&k==0&&v==VR_NO_DATA&&(out->rows[out->count-1].nrc==0x7e||out->rows[out->count-1].nrc==0x7f||out->rows[out->count-1].nrc==0x80)){
                     v=lt3_read(&j,r,0x10,0x92,out,limit(&j,2500));
                     extended=true;
                     if(v==VR_OK)v=lt3_read(&j,r,0x21,r->sel[k],out,limit(&j,2500));

@@ -1,0 +1,154 @@
+{
+  "source": "SpeedGarage VN83X ODIS base-variant compiled records; 17 Dec 2026 VCDS autoscan",
+  "status": "static_candidate_not_live_verified",
+  "modules": [
+    {
+      "logical": "92",
+      "module": "ASG906",
+      "tx": "7E1",
+      "rx": "7E9",
+      "commands": [
+        "21 01",
+        "21 02",
+        "21 03"
+      ],
+      "signals": "gearbox inputs, outputs, switch state"
+    },
+    {
+      "logical": "95",
+      "module": "ESP906",
+      "tx": "784",
+      "rx": "785",
+      "commands": [
+        "21 01",
+        "21 02",
+        "21 03",
+        "21 04"
+      ],
+      "signals": "wheel speed, analog, digital, CAN"
+    },
+    {
+      "logical": "99",
+      "module": "EZS_LT3",
+      "tx": "4E0",
+      "rx": "5FF",
+      "commands": [
+        "21 04",
+        "21 10",
+        "21 28"
+      ],
+      "signals": "odometer, terminal status, supply voltage"
+    },
+    {
+      "logical": "9B",
+      "module": "TF906",
+      "tx": "6C8",
+      "rx": "4E8",
+      "commands": [
+        "21 20",
+        "21 21",
+        "21 29",
+        "21 33"
+      ],
+      "signals": "door analog/digital states, window"
+    },
+    {
+      "logical": "B0",
+      "module": "DBE906",
+      "tx": "667",
+      "rx": "4E7",
+      "commands": [
+        "21 02",
+        "21 03",
+        "21 04",
+        "21 A0"
+      ],
+      "signals": "roof lights, switch states, rain/light sensor"
+    },
+    {
+      "logical": "B1",
+      "module": "OBF906",
+      "tx": "6A5",
+      "rx": "4E5",
+      "commands": [
+        "21 02"
+      ],
+      "signals": "upper console buttons"
+    },
+    {
+      "logical": "B3",
+      "module": "AAG169",
+      "tx": "730",
+      "rx": "4F0",
+      "commands": [
+        "21 03",
+        "21 05",
+        "21 25"
+      ],
+      "signals": "trailer switches, output, lamp load"
+    },
+    {
+      "logical": "B4",
+      "module": "SAM906",
+      "tx": "662",
+      "rx": "4E2",
+      "commands": [
+        "21 20",
+        "21 21",
+        "21 22",
+        "21 26",
+        "21 29",
+        "21 30",
+        "21 31",
+        "21 32",
+        "21 33"
+      ],
+      "signals": "central electronics, light switch, analog/digital, outputs"
+    },
+    {
+      "logical": "B6",
+      "module": "MRM906",
+      "tx": "792",
+      "rx": "793",
+      "commands": [
+        "21 00",
+        "21 03",
+        "21 07"
+      ],
+      "signals": "switches, battery voltage, steering angle"
+    }
+  ],
+  "alternative_uds_variants": [
+    {
+      "module": "ESP9CEI",
+      "tx": "784",
+      "rx": "785",
+      "commands": [
+        "22 20 01",
+        "22 20 02",
+        "22 20 03",
+        "22 20 04"
+      ]
+    },
+    {
+      "module": "OBF2G",
+      "tx": "6A5",
+      "rx": "4E5",
+      "commands": [
+        "22 FD 35",
+        "22 02 02"
+      ]
+    },
+    {
+      "module": "TM906",
+      "tx": "730",
+      "rx": "4F0",
+      "commands": [
+        "22 07 00",
+        "22 07 01",
+        "22 07 04"
+      ]
+    }
+  ],
+  "excluded": "Immo, central lock security and airbag diagnostic polling; no coding or control. Variant and scaling require physical verification."
+}

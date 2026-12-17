@@ -64,7 +64,7 @@ typedef struct {
     vlinker_group_t groups[VLINKER_EXTRA_COUNT];
 } vlinker_extra_result_t;
 vlinker_follow_result_t vlinker_follow_full_run(const vlinker_raw_io_t *,bool idle,vlinker_extra_result_t *);
-#define LT3_MAX_ROWS 48u
+#define LT3_MAX_ROWS 80u
 #define LT3_MAX_DATA 64u
 typedef struct {
     uint16_t request_id, response_id;
