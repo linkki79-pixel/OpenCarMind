@@ -59,7 +59,29 @@ static void test_auto(void){
     for(unsigned t=27000;t<33000;t+=1000)assert(!crafter_auto_step(&a,t,true,0,true,800,true));
     assert(crafter_auto_step(&a,33000,true,0,true,800,true));
 }
+static void test_r05(void){
+    crafter_auto_t a;
+    crafter_auto_init(&a,1000);
+    /* Short initial session, reconnect within original window; interleaved
+       speed and RPM queries model ordinary polling without same-row updates. */
+    assert(!crafter_auto_observe(&a,1000,true,0,1000,true,850,1000,true));
+    crafter_auto_link_reset(&a);
+    unsigned queued=0;
+    for(uint32_t t=5000;t<20000;t+=400){
+        uint32_t speed=t-(t%800),rpm=t-((t+400)%800);
+        queued+=crafter_auto_observe(&a,t,true,0,speed,true,850,rpm,true);
+    }
+    assert(queued==1&&a.reason==CA_QUEUED);
+    crafter_auto_init(&a,1000);
+    for(uint32_t t=1000;t<20000;t+=400)
+        assert(!crafter_auto_observe(&a,t,true,0,1000,true,850,1000,true));
+    assert(!a.closed);
+    assert(!crafter_auto_observe(&a,20000,true,2,20000,false,0,0,true)&&a.reason==CA_MOTION&&a.closed);
+    crafter_auto_link_reset(&a);
+    assert(!crafter_auto_observe(&a,21000,true,0,21000,true,850,21000,true));
+}
 int main(void){
+    test_r05();
     test_auto();
     unsigned raw=vlinker_raw_selftest(),follow=vlinker_follow_selftest();
     printf("Existing raw selftest=%u follow selftest=%u\n",raw,follow);
@@ -80,5 +102,5 @@ int main(void){
     assert(!r.baseline&&r.restored&&!s.claims&&!s.requests);
     s=(sim_t){0};vlinker_lt3_collect_guarded_run(&io,&r,claim);
     assert(r.baseline&&r.restored&&s.claims==1&&s.requests==21&&r.status==VR_OK);
-    puts("CRAFTER R04 host tests PASS");return 0;
+    puts("CRAFTER R05 host tests PASS");return 0;
 }

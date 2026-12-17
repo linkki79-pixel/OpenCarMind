@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include "vlinker_raw_test.h"
 #include "crafter_autostart.h"
@@ -1311,7 +1312,7 @@ typedef struct { uint32_t epoch; unsigned drops; bool sync;
  * Fail closed on NVS errors. Manual explicit capture is unaffected. */
 static bool crafter_auto_pending(void){
     nvs_handle_t h;
-    esp_err_t e=nvs_open("crafter_r04",NVS_READONLY,&h);
+    esp_err_t e=nvs_open("crafter_r05",NVS_READONLY,&h);
     if(e==ESP_ERR_NVS_NOT_FOUND)return true;
     if(e!=ESP_OK)return false;
     uint8_t used=0;
@@ -1323,7 +1324,7 @@ static bool crafter_auto_claim(void *ctx){
     bench_raw_owner_t *o=ctx;
     if(!sdlog_ok()||!crafter_auto_pending())return false;
     nvs_handle_t h;
-    esp_err_t e=nvs_open("crafter_r04",NVS_READWRITE,&h);
+    esp_err_t e=nvs_open("crafter_r05",NVS_READWRITE,&h);
     if(e!=ESP_OK)return false;
     e=nvs_set_u8(h,"used",1);
     if(e==ESP_OK)e=nvs_commit(h);
@@ -1595,6 +1596,7 @@ static void obd_task(void *arg)
 {
 #if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
     bool auto_boot_used=false;
+    crafter_auto_t auto_state={0};
 #endif
     for (;;) {
         xEventGroupWaitBits(s_ev, LINK_UP_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -1687,10 +1689,17 @@ static void obd_task(void *arg)
         diesel_summary();
         char resp[64];
 #if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
-        crafter_auto_t auto_state;
-        crafter_auto_init(&auto_state,(uint64_t)(esp_timer_get_time()/1000));
-        auto_state.closed=auto_boot_used||!crafter_auto_pending();
-        auto_boot_used=true; /* do not rearm on reconnect, reinitialization or later stop */
+        /* Preserve the original boot opportunity through an early OBD reconnect.
+           Never rearm after motion, expiration or an attempted acquisition. */
+        if(!auto_boot_used){
+            crafter_auto_init(&auto_state,(uint64_t)(esp_timer_get_time()/1000));
+            auto_state.closed=!crafter_auto_pending();
+            if(auto_state.closed)auto_state.reason=CA_ALREADY;
+            auto_boot_used=true;
+        }
+        crafter_auto_link_reset(&auto_state);
+        s_field_ms[F_speed]=s_field_ms[F_rpm]=0;
+        unsigned auto_last_reason=UINT_MAX;
         bool auto_queued=false;
 #endif
         s_in_drive = true;
@@ -1963,13 +1972,23 @@ static void obd_task(void *arg)
                 pattern_step(&snap);
                 sdlog_write_row(&snap);
 #if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
-                if(crafter_auto_step(&auto_state,(uint64_t)(esp_timer_get_time()/1000),
-                    cycle_field(F_speed)&&OBD_HAS(&snap,F_speed),snap.f[F_speed],
-                    cycle_field(F_rpm)&&OBD_HAS(&snap,F_rpm),snap.f[F_rpm],
-                    sdlog_ok()&&custom_read_active()&&!sched_safe_mode()&&
-                    !atomic_load(&s_raw_busy)&&!atomic_load(&s_raw_fenced)&&!atomic_load(&s_raw_ticket))){
+                bool auto_ready=sdlog_ok()&&custom_read_active()&&!sched_safe_mode()&&
+                    !atomic_load(&s_raw_busy)&&!atomic_load(&s_raw_fenced)&&!atomic_load(&s_raw_ticket);
+                if(crafter_auto_observe(&auto_state,(uint64_t)(esp_timer_get_time()/1000),
+                    OBD_HAS(&snap,F_speed),snap.f[F_speed],s_field_ms[F_speed],
+                    OBD_HAS(&snap,F_rpm),snap.f[F_rpm],s_field_ms[F_rpm],auto_ready)){
                     auto_queued=elm_crafter_request();
+                    if(!auto_queued)auto_state.reason=CA_QUEUE_FAILED;
                     if(auto_queued)ESP_LOGI(TAG,"Crafter one-shot automatic commissioning queued");
+                }
+                if(auto_state.reason!=auto_last_reason){
+                    auto_last_reason=auto_state.reason;
+                    char why[256];
+                    snprintf(why,sizeof why,"{\"reason\":%u,\"closed\":%s,\"samples\":%u,\"ready\":%s,\"speed_at_ms\":%u,\"rpm_at_ms\":%u,\"safe_mode\":%s}",
+                        auto_state.reason,auto_state.closed?"true":"false",auto_state.good_count,auto_ready?"true":"false",
+                        (unsigned)s_field_ms[F_speed],(unsigned)s_field_ms[F_rpm],sched_safe_mode()?"true":"false");
+                    sdlog_meta_set_json("crafter_auto_r05",why);
+                    ESP_LOGI(TAG,"Crafter R05 auto %s",why);
                 }
 #endif
                 diesel_store_checkpoint((uint32_t)(esp_timer_get_time()/1000),false);
