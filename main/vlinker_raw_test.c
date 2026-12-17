@@ -637,7 +637,7 @@ static bool candidate_reads(job_t *j,vlinker_follow_result_t *r,uint64_t end){
     }
     if(!candidate_exchange(j,0x21,0x0f,&txseq,&rxseq,r->peer_t1_us,r->peer_t3_us,
                            end,msg,&n,&r->group_ack,&r->nrc)||!group15_layout(msg,n,j->idle))return false;
-    memcpy(r->group15,msg+2,24);r->group15_ok=true;
+    memcpy(r->group15,msg+2,24);r->group15_ok=true;r->fuel_at_ms=j->io->now_ms(j->io->ctx);
     if(!j->all)return true;
     r->groups[0].id=15;memcpy(r->groups[0].data,msg+2,24);r->groups_ok=1;
     for(unsigned i=1;i<VLINKER_GROUP_COUNT;i++){
@@ -732,15 +732,17 @@ static int route_follow(job_t *j,vlinker_follow_result_t *r){
         return VR_STOP;
     r->channel_closed=true;
     if(!counters(j,close_end))return VR_INVALID;
+    r->clean_close=true;
     return result;
 }
-static vlinker_follow_result_t follow_run(const vlinker_raw_io_t *io,bool route,bool idle,bool all,vlinker_extra_result_t *extra){
+static vlinker_follow_result_t follow_run(const vlinker_raw_io_t *io,bool route,bool idle,bool all,vlinker_extra_result_t *extra,bool (*permit)(void *),bool retain_fuel){
     vlinker_follow_result_t r={.status=VR_STOP,.channel_closed=true};
     if(!io||!io->active||!io->now_ms||!io->command||!io->active(io->ctx))return r;
     job_t j={.io=io,.end=io->now_ms(io->ctx)+(extra?155000:all?80000:route?55000:35000),.idle=idle,.all=all,.extra=extra};
     if(!tx(&j,"VTI",limit(&j,3000))||strcmp(j.text,"vLinker FS v2.3.24"))return r;
     if(!base(&j,limit(&j,12000),true))return r;
     r.baseline=true;
+    if(permit&&!permit(io->ctx)){r.restored=true;r.post_parked=true;return r;}
     if(stp31_control(&j,limit(&j,8000))){
         r.raw_control=true;
         r.status=route?route_follow(&j,&r):fast_follow(&j,&r);
@@ -748,8 +750,10 @@ static vlinker_follow_result_t follow_run(const vlinker_raw_io_t *io,bool route,
     if(io->active(io->ctx)){
         if(r.channel_closed){
             r.restored=base(&j,io->now_ms(io->ctx)+12000,false);
-            if((idle||all)&&r.restored&&!parked_state(&j,io->now_ms(io->ctx)+5000))
-                r.status=VR_INVALID;
+            if((idle||all)&&r.restored){
+                r.post_parked=parked_state(&j,io->now_ms(io->ctx)+5000);
+                if(!r.post_parked)r.status=VR_INVALID;
+            }
         }
         else
             /* Local adapter reset only. Unknown ECU channel is not closed
@@ -760,18 +764,32 @@ static vlinker_follow_result_t follow_run(const vlinker_raw_io_t *io,bool route,
     r.proactive_tests=j.proactive_tests;r.proactive_replies=j.proactive_replies;
     r.ack_gap_max_ms=j.ack_gap_max_ms;r.late_ack=j.late_ack;r.extended_ack=j.extended_ack;
     if(!r.restored)r.status=VR_STOP;
-    if(!r.restored||!r.channel_closed||r.status!=VR_OK){r.group15_ok=false;memset(r.group15,0,sizeof r.group15);r.groups_ok=0;memset(r.groups,0,sizeof r.groups);}
+    if(!r.restored||!r.channel_closed||r.status!=VR_OK){
+        if(!(retain_fuel&&r.restored&&r.channel_closed&&r.clean_close&&r.post_parked&&r.identity_ok&&r.group15_ok&&r.group_ack)){
+            r.group15_ok=false;memset(r.group15,0,sizeof r.group15);r.fuel_at_ms=0;
+        }
+        r.groups_ok=0;memset(r.groups,0,sizeof r.groups);
+    }
     return r;
 }
 
-vlinker_follow_result_t vlinker_follow_run(const vlinker_raw_io_t *io,bool route){return follow_run(io,route,false,false,NULL);}
-vlinker_follow_result_t vlinker_follow_idle_run(const vlinker_raw_io_t *io){return follow_run(io,true,true,false,NULL);}
+vlinker_follow_result_t vlinker_follow_run(const vlinker_raw_io_t *io,bool route){return follow_run(io,route,false,false,NULL,NULL,false);}
+vlinker_follow_result_t vlinker_follow_idle_run(const vlinker_raw_io_t *io){return follow_run(io,true,true,false,NULL,NULL,false);}
 
-vlinker_follow_result_t vlinker_follow_all_run(const vlinker_raw_io_t *io,bool idle){return follow_run(io,true,idle,true,NULL);}
+vlinker_follow_result_t vlinker_follow_all_run(const vlinker_raw_io_t *io,bool idle){return follow_run(io,true,idle,true,NULL,NULL,false);}
 
 vlinker_follow_result_t vlinker_follow_full_run(const vlinker_raw_io_t *io,bool idle,vlinker_extra_result_t *extra){
     if(extra){memset(extra,0,sizeof *extra);extra->status=VR_STOP;}
-    vlinker_follow_result_t r=follow_run(io,true,idle,true,extra);
+    vlinker_follow_result_t r=follow_run(io,true,idle,true,extra,NULL,false);
+    if(extra&&(!r.restored||!r.channel_closed||!r.identity_ok||r.status!=VR_OK)){
+        extra->groups_ok=0;extra->status=VR_STOP;
+    }
+    return r;
+}
+
+vlinker_follow_result_t vlinker_follow_fuel_first_run(const vlinker_raw_io_t *io,vlinker_extra_result_t *extra,bool (*permit)(void *)){
+    if(extra){memset(extra,0,sizeof *extra);extra->status=VR_STOP;}
+    vlinker_follow_result_t r=follow_run(io,true,true,true,extra,permit,true);
     if(extra&&(!r.restored||!r.channel_closed||!r.identity_ok||r.status!=VR_OK)){
         extra->groups_ok=0;extra->status=VR_STOP;
     }

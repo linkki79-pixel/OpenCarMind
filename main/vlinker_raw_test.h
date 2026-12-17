@@ -37,7 +37,8 @@ typedef struct {
     bool parameters,channel_closed;
     unsigned normal_samples,short_timeout_samples,count_samples;
     unsigned tester_tx,block_size,refusal_code,setup_replies;
-    bool session_ok,identity_ok,group15_ok;
+    bool session_ok,identity_ok,group15_ok,post_parked,clean_close;
+    uint64_t fuel_at_ms;
     bool session_ack,identity_ack,group_ack;
     unsigned nrc;
     uint8_t group15[24];
@@ -64,6 +65,7 @@ typedef struct {
     vlinker_group_t groups[VLINKER_EXTRA_COUNT];
 } vlinker_extra_result_t;
 vlinker_follow_result_t vlinker_follow_full_run(const vlinker_raw_io_t *,bool idle,vlinker_extra_result_t *);
+vlinker_follow_result_t vlinker_follow_fuel_first_run(const vlinker_raw_io_t *,vlinker_extra_result_t *,bool (*permit)(void *));
 #define LT3_MAX_ROWS 80u
 #define LT3_MAX_DATA 64u
 typedef struct {

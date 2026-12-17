@@ -636,6 +636,17 @@ static unsigned full_selftest(void){
         }
         if(!ok){printf("OCM_FULL_SELFTEST_FAIL scenario=%u status=%d count=%u requests=%u acks=%u bad=%d\n",scenario,r.status,r.groups_ok,x.requests,x.group_acks,x.base.bad);failures++;}
     }
+    /* Preserve fuel only after clean close and stationary restoration. */
+    full_fake_t x={.base={.t=1000,.alive=true},.scenario=36,.idle=true};
+    vlinker_raw_io_t io={&x,ft,fa,full_fc,NULL,fq,frt};
+    vlinker_extra_result_t extra;
+    vlinker_follow_result_t r=vlinker_follow_fuel_first_run(&io,&extra,NULL);
+    if(r.status!=VR_INVALID||!r.group15_ok||!r.post_parked||!r.restored||!r.clean_close||r.group15[8]!=7||!r.fuel_at_ms){
+        printf("R08 fuel preservation failure status=%d fuel=%d code=%u parked=%d close=%d\n",r.status,r.group15_ok,r.group15[8],r.post_parked,r.clean_close);failures++;
+    }
+    x=(full_fake_t){.base={.t=1000,.alive=true},.scenario=44,.idle=true};
+    r=vlinker_follow_fuel_first_run(&io,&extra,NULL);
+    if(r.group15_ok||r.restored){puts("R08 unsafe fuel retention");failures++;}
     return failures;
 }
 

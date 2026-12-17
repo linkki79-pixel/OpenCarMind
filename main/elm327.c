@@ -1312,7 +1312,7 @@ typedef struct { uint32_t epoch; unsigned drops; bool sync;
  * Fail closed on NVS errors. Manual explicit capture is unaffected. */
 static bool crafter_auto_pending(void){
     nvs_handle_t h;
-    esp_err_t e=nvs_open("crafter_r05",NVS_READONLY,&h);
+    esp_err_t e=nvs_open("crafter_r08",NVS_READONLY,&h);
     if(e==ESP_ERR_NVS_NOT_FOUND)return true;
     if(e!=ESP_OK)return false;
     uint8_t used=0;
@@ -1324,7 +1324,7 @@ static bool crafter_auto_claim(void *ctx){
     bench_raw_owner_t *o=ctx;
     if(!sdlog_ok()||!crafter_auto_pending())return false;
     nvs_handle_t h;
-    esp_err_t e=nvs_open("crafter_r05",NVS_READWRITE,&h);
+    esp_err_t e=nvs_open("crafter_r08",NVS_READWRITE,&h);
     if(e!=ESP_OK)return false;
     e=nvs_set_u8(h,"used",1);
     if(e==ESP_OK)e=nvs_commit(h);
@@ -1554,21 +1554,27 @@ OBD_COLD static void crafter_raw_once(unsigned epoch,bool automatic){
        xSemaphoreTake(s_txn_lock,0)==pdTRUE){
         bench_raw_owner_t owner={.epoch=epoch,.drops=atomic_load(&s_raw_rx_drops),.sync=true};
         vlinker_raw_io_t io={&owner,bench_now,bench_active,bench_command,bench_event,bench_quiet,bench_reply_times};
+        /* R08: exact V14 engine route first. Claim only after stationary
+           identity preflight; preserve fuel independently of later groups. */
 #if CONFIG_IDF_TARGET_ESP32S3
-        vlinker_lt3_collect_guarded_run(&io,body,automatic?crafter_auto_claim:NULL);
+        f=vlinker_follow_fuel_first_run(&io,extra,automatic?crafter_auto_claim:NULL);
 #else
-        vlinker_lt3_collect_run(&io,body);
+        f=vlinker_follow_fuel_first_run(&io,extra,NULL);
 #endif
-        restored=body->restored&&bench_active(&owner);
-        if(restored&&(!automatic||owner.auto_claimed)){
-            /* Parked state loss cancels the rest of commissioning. */
-            f.status=body->parked_lost?VR_INVALID:VR_STOP;
-            crafter_save_body(body,start_ms);
+        restored=f.restored&&bench_active(&owner);
+        if(restored&&f.post_parked&&f.group15_ok&&f.identity_ok&&f.channel_closed&&f.clean_close){
+            unsigned code=f.group15[8];
+            unsigned lo=(code*10000u+509u)/510u,hi=((code+1u)*10000u-1u)/510u;
+            char fuel[384];
+            snprintf(fuel,sizeof fuel,"{\"source\":\"ecu_kwp_tp20_210f_field3\",\"candidate\":true,\"historical\":true,\"raw_code\":%u,\"at_ms\":%llu,\"min_clph\":%u,\"max_clph\":%u,\"engine_status\":%d}",code,(unsigned long long)f.fuel_at_ms,lo,hi,f.status);
+            sdlog_meta_set_json("crafter_ecu_fuel_r08",fuel);
+        }
+        if(restored&&f.post_parked&&(!automatic||owner.auto_claimed)){
             sched_kick();
-            if(!body->parked_lost){
-                f=vlinker_follow_full_run(&io,true,extra);
-                restored=f.restored&&bench_active(&owner);
-            }
+            int64_t body_start=esp_timer_get_time()/1000;
+            vlinker_lt3_collect_run(&io,body);
+            restored=body->restored&&bench_active(&owner);
+            if(restored)crafter_save_body(body,body_start);
         }
         if(!restored){s_halt=true;atomic_store(&s_raw_fenced,true);}
         s_cur_header[0]=0;
@@ -1590,7 +1596,7 @@ OBD_COLD static void crafter_raw_once(unsigned epoch,bool automatic){
             f.baseline?"true":"false",f.setup_attempted?"true":"false",f.setup_reply?"true":"false",
             f.session_ok?"true":"false",f.identity_ok?"true":"false",f.channel_closed?"true":"false",
             f.groups_ok,f.failed_group,extra->groups_ok,f.nrc);
-        sdlog_meta_set_json("crafter_engine_attempt_r07",diagnostic);
+        sdlog_meta_set_json("crafter_engine_attempt_r08",diagnostic);
     }
     if(restored&&status==VR_OK&&f.identity_ok&&f.channel_closed&&f.groups_ok==VLINKER_GROUP_COUNT){
         crafter_save_groups("crafter_tp20_r01",f.groups,f.groups_ok,status,0,start_ms);
