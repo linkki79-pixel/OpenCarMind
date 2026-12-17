@@ -1583,6 +1583,15 @@ OBD_COLD static void crafter_raw_once(unsigned epoch,bool automatic){
     int status=restored?f.status:VR_STOP;
     atomic_store(&s_raw_last_status,status);
     ESP_LOGI(TAG,"Crafter parked acquisition: status=%d engine=%u extras=%u body=%u/%u restored=%d",status,f.groups_ok,extra->groups_ok,body->positives,body->count,restored);
+    if(restored){
+        char diagnostic[512];
+        snprintf(diagnostic,sizeof diagnostic,"{\"status\":%d,\"body_status\":%d,\"body_rows\":%u,\"body_positives\":%u,\"parked_lost\":%s,\"engine_baseline\":%s,\"setup_attempted\":%s,\"setup_reply\":%s,\"session_ok\":%s,\"identity_ok\":%s,\"channel_closed\":%s,\"groups\":%u,\"failed_group\":%u,\"extra_groups\":%u,\"nrc\":%u}",
+            status,body->status,body->count,body->positives,body->parked_lost?"true":"false",
+            f.baseline?"true":"false",f.setup_attempted?"true":"false",f.setup_reply?"true":"false",
+            f.session_ok?"true":"false",f.identity_ok?"true":"false",f.channel_closed?"true":"false",
+            f.groups_ok,f.failed_group,extra->groups_ok,f.nrc);
+        sdlog_meta_set_json("crafter_engine_attempt_r07",diagnostic);
+    }
     if(restored&&status==VR_OK&&f.identity_ok&&f.channel_closed&&f.groups_ok==VLINKER_GROUP_COUNT){
         crafter_save_groups("crafter_tp20_r01",f.groups,f.groups_ok,status,0,start_ms);
         crafter_save_groups("crafter_tp20_extra_r03",extra->groups,extra->groups_ok,extra->status,extra->failed_group,start_ms);
@@ -1716,7 +1725,7 @@ static void obd_task(void *arg)
 #else
                     bool automatic=false;
 #endif
-                    if(automatic)show_prompt("Crafter auto reading. Stay parked!",260000);
+                    if(automatic)show_prompt("Crafter auto reading. Stay parked!",300000);
                     crafter_raw_once(ticket,automatic);
                     if(automatic){
                         int st=atomic_load(&s_raw_last_status);

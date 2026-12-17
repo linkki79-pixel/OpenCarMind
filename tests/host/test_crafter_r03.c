@@ -3,7 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-typedef struct {uint64_t t;unsigned tx,rx,fc,requests;bool moving,bad_sender,fail_restore,wrong_identity,deny;unsigned resets,claims;} sim_t;
+typedef struct {uint64_t t;unsigned tx,rx,fc,requests;bool moving,bad_sender,fail_restore,wrong_identity,deny,bad_esp,move_after_esp;unsigned resets,claims;} sim_t;
 static uint64_t now(void *p){return ((sim_t*)p)->t;}
 static bool active(void *p){(void)p;return true;}
 static bool command(void *p,const char *c,char *o,size_t cap,uint64_t end){
@@ -23,7 +23,8 @@ static bool command(void *p,const char *c,char *o,size_t cap,uint64_t end){
     else if(!strcmp(c,"ATCRA"))s->rx=0;
     else if(!strcmp(c,"1A87")){
         assert(s->tx==s->fc);s->requests++;
-        if(s->tx==0x796||s->tx==0x791||s->tx==0x733||s->tx==0x7e1){
+        if(s->tx==0x784&&s->bad_esp){v="785035B8701";if(s->move_after_esp)s->moving=true;}
+        else if(s->tx==0x796||s->tx==0x791||s->tx==0x733||s->tx==0x7e1||s->tx==0x792){
             snprintf(buf,sizeof buf,"%03X035A8701",s->bad_sender?0x798:s->rx);v=buf;
         }else v="NO DATA";
     }else if(!strncmp(c,"21",2)){
@@ -32,7 +33,8 @@ static bool command(void *p,const char *c,char *o,size_t cap,uint64_t end){
         else if(s->tx==0x791&&!strcmp(c,"2149"))v="4F1056149286420";
         else if(s->tx==0x733&&!strcmp(c,"2102"))v="4F3100C61020A141E28\n4F321323C46505A64";
         else if(s->tx==0x7e1&&!strcmp(c,"2102"))v="7E90461020102";
-        else {assert(s->tx==0x791||s->tx==0x733||s->tx==0x7e1);v="NO DATA";}
+        else if(s->tx==0x792&&!strcmp(c,"2103"))v="7930461030001";
+        else {assert(s->tx==0x791||s->tx==0x733||s->tx==0x7e1||s->tx==0x792);v="NO DATA";}
     }else assert(!strncmp(c,"AT",2));
     snprintf(o,cap,"%s",v);return true;
 }
@@ -90,7 +92,7 @@ int main(void){
     sim_t s={0};vlinker_raw_io_t io={.ctx=&s,.now_ms=now,.active=active,.command=command};
     vlinker_lt3_result_t r;vlinker_lt3_collect_run(&io,&r);
     printf("Body normal: restored=%d status=%d rows=%u positive=%u\n",r.restored,r.status,r.count,r.positives);
-    assert(r.baseline&&r.restored&&r.status==VR_OK&&r.positives==8&&r.count==32);
+    assert(r.baseline&&r.restored&&r.status==VR_OK&&r.positives==10&&r.count==34);
     assert(r.rows[1].len==5&&r.rows[1].data[3]==42);
     s=(sim_t){.moving=true};vlinker_lt3_collect_run(&io,&r);assert(!r.baseline&&r.restored&&!s.requests);
     s=(sim_t){.bad_sender=true};vlinker_lt3_collect_run(&io,&r);assert(r.status==VR_INVALID&&r.restored&&s.requests==1);
@@ -102,6 +104,10 @@ int main(void){
     s=(sim_t){.moving=true};vlinker_lt3_collect_guarded_run(&io,&r,claim);
     assert(!r.baseline&&r.restored&&!s.claims&&!s.requests);
     s=(sim_t){0};vlinker_lt3_collect_guarded_run(&io,&r,claim);
-    assert(r.baseline&&r.restored&&s.claims==1&&s.requests==32&&r.status==VR_OK);
-    puts("CRAFTER R06 host tests PASS");return 0;
+    assert(r.baseline&&r.restored&&s.claims==1&&s.requests==34&&r.status==VR_OK);
+    s=(sim_t){.bad_esp=true};vlinker_lt3_collect_run(&io,&r);
+    assert(r.restored&&r.status==VR_INVALID&&r.count==34&&r.positives==10&&s.resets==3);
+    s=(sim_t){.bad_esp=true,.move_after_esp=true};vlinker_lt3_collect_run(&io,&r);
+    assert(r.restored&&r.parked_lost&&r.count<34);
+    puts("CRAFTER R07 host tests PASS");return 0;
 }

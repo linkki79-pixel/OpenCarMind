@@ -786,9 +786,6 @@ static const lt3_route_t lt3_routes[]={
     {0x796,0x797,1,{0x7d}}, /* fuel in litres and percent */
     {0x791,0x4f1,11,{0x49,0x42,0x52,0x40,0x48,0x46,0x41,0x44,0x43,0x51,0x3b}},
     {0x733,0x4f3,3,{0x02,0x01,0x03}},
-    {0x73b,0x4fb,1,{0x01}},
-    {0x739,0x4f9,1,{0x01}},
-    {0x72e,0x4ee,2,{0x01,0x02}},
     /* R06: local ODIS static candidates, only after installed modules above.
        Identity reply and existing stationary guard are mandatory. */
     {0x7e1,0x7e9,2,{0x02,0x03}}, /* ASG906 */
@@ -800,6 +797,10 @@ static const lt3_route_t lt3_routes[]={
     {0x730,0x4f0,2,{0x03,0x05}}, /* AAG169 */
     {0x662,0x4e2,3,{0x20,0x22,0x26}}, /* SAM906 */
     {0x792,0x793,2,{0x03,0x07}}, /* MRM906 */
+    {0x73b,0x4fb,1,{0x01}},
+    {0x739,0x4f9,1,{0x01}},
+    {0x72e,0x4ee,2,{0x01,0x02}},
+    /* Optional heaters that were absent in actual session 51 go last. */
 
 };
 static bool lt3_header(job_t *j,const char *prefix,unsigned id,uint64_t end){
@@ -844,7 +845,7 @@ void vlinker_lt3_collect_guarded_run(const vlinker_raw_io_t *io,vlinker_lt3_resu
     if(!out)return;
     memset(out,0,sizeof *out);out->status=VR_STOP;
     if(!io||!io->active||!io->now_ms||!io->command||!io->active(io->ctx))return;
-    job_t j={.io=io,.end=io->now_ms(io->ctx)+60000,.idle=true};
+    job_t j={.io=io,.end=io->now_ms(io->ctx)+100000,.idle=true};
     if(!tx(&j,"VTI",limit(&j,3000)))return;
     if(strcmp(j.text,"vLinker FS v2.3.24")){
         /* VTI did not alter adapter state. Do not reset a different adapter. */
@@ -860,14 +861,25 @@ void vlinker_lt3_collect_guarded_run(const vlinker_raw_io_t *io,vlinker_lt3_resu
                !lt3_route(&j,r,limit(&j,5000))){out->status=VR_INVALID;break;}
             int v=lt3_read(&j,r,0x1a,0x87,out,limit(&j,2500));
             if(v==VR_NO_DATA)goto next_route; /* absent/negative optional ECU */
-            if(v!=VR_OK){out->status=v;break;}
+            if(v!=VR_OK){
+                out->status=v;
+                /* R07: a complete but invalid reply on a candidate module is
+                 * isolated. Never interpret it or send more to that module.
+                 * Re-enter ordinary OBD, recheck exact identity and parked
+                 * state before continuing. Lost prompt/link is not recoverable. */
+                if(i>=3&&v==VR_INVALID&&io->active(io->ctx)){
+                    if(base(&j,limit(&j,12000),true))continue;
+                    out->parked_lost=true;
+                }
+                break;
+            }
             bool bad=false,extended=false;
             for(unsigned k=0;k<r->n;k++){
                 v=lt3_read(&j,r,0x21,r->sel[k],out,limit(&j,2500));
                 if(v==VR_INVALID||v==VR_STOP){out->status=v;bad=true;break;}
                 /* If default session refused explicitly, use only the ODIS-defined
                    extended session, and return to normal before another ECU. */
-                if(i<6&&k==0&&v==VR_NO_DATA&&(out->rows[out->count-1].nrc==0x7e||out->rows[out->count-1].nrc==0x7f||out->rows[out->count-1].nrc==0x80)){
+                if((i<3||r->tx==0x73b||r->tx==0x739||r->tx==0x72e)&&k==0&&v==VR_NO_DATA&&(out->rows[out->count-1].nrc==0x7e||out->rows[out->count-1].nrc==0x7f||out->rows[out->count-1].nrc==0x80)){
                     v=lt3_read(&j,r,0x10,0x92,out,limit(&j,2500));
                     extended=true;
                     if(v==VR_OK)v=lt3_read(&j,r,0x21,r->sel[k],out,limit(&j,2500));
@@ -878,7 +890,13 @@ void vlinker_lt3_collect_guarded_run(const vlinker_raw_io_t *io,vlinker_lt3_resu
                 v=lt3_read(&j,r,0x10,0x81,out,limit(&j,2500));
                 if(v!=VR_OK){out->status=VR_STOP;return;}
             }
-            if(bad)break;
+            if(bad){
+                if(i>=3&&v==VR_INVALID&&!extended&&io->active(io->ctx)){
+                    if(base(&j,limit(&j,12000),true))continue;
+                    out->parked_lost=true;
+                }
+                break;
+            }
 next_route:
             /* Between modules verify stopped engine/speed on ordinary OBD, then next
                route redefines its FC header. No motion monitoring within reply. */
