@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include "vlinker_raw_test.h"
+#include "crafter_autostart.h"
+#include "nvs.h"
 #include "ml_infer.h"
 #include "rev_task.h"
 #include "rev_diesel.h"
@@ -51,7 +53,7 @@ static volatile bool        s_in_drive;    /* the poll loop is running */
 #define ECU_QUIET_US        (15 * 1000000LL)   /* no answer for this long ends the drive (ignition off) */
 static SemaphoreHandle_t    s_txn_lock;
 #if !BOARD_MOSAICO
-/* Explicit, bounded V14 stationary qualification; not continuous driving or passive CAN capture. */
+/* Bounded stationary commissioning; not continuous driving or passive CAN capture. */
 static _Atomic unsigned s_raw_ticket,s_raw_rx_drops;
 static _Atomic bool s_raw_busy,s_raw_fenced;
 static _Atomic int s_raw_last_status=-1;
@@ -1302,7 +1304,34 @@ static void run_explore(void)
 
 #if !BOARD_MOSAICO
 typedef struct { uint32_t epoch; unsigned drops; bool sync;
-    uint64_t first_line_ms,last_line_ms,last_data_ms;bool have_times; } bench_raw_owner_t;
+    uint64_t first_line_ms,last_line_ms,last_data_ms;bool have_times,auto_claimed; } bench_raw_owner_t;
+#if CONFIG_IDF_TARGET_ESP32S3
+/* Commit the one-shot claim before active manufacturer traffic. A reset
+ * or interrupted capture cannot authorize another unsolicited attempt.
+ * Fail closed on NVS errors. Manual explicit capture is unaffected. */
+static bool crafter_auto_pending(void){
+    nvs_handle_t h;
+    esp_err_t e=nvs_open("crafter_r04",NVS_READONLY,&h);
+    if(e==ESP_ERR_NVS_NOT_FOUND)return true;
+    if(e!=ESP_OK)return false;
+    uint8_t used=0;
+    e=nvs_get_u8(h,"used",&used);
+    nvs_close(h);
+    return e==ESP_ERR_NVS_NOT_FOUND;
+}
+static bool crafter_auto_claim(void *ctx){
+    bench_raw_owner_t *o=ctx;
+    if(!sdlog_ok()||!crafter_auto_pending())return false;
+    nvs_handle_t h;
+    esp_err_t e=nvs_open("crafter_r04",NVS_READWRITE,&h);
+    if(e!=ESP_OK)return false;
+    e=nvs_set_u8(h,"used",1);
+    if(e==ESP_OK)e=nvs_commit(h);
+    nvs_close(h);
+    o->auto_claimed=e==ESP_OK;
+    return o->auto_claimed;
+}
+#endif
 static uint64_t bench_now(void *ctx){
     (void)ctx;return (uint64_t)(esp_timer_get_time()/1000);
 }
@@ -1514,7 +1543,7 @@ static void crafter_save_groups(const char *key,const vlinker_group_t *groups,un
     }
     free(j);
 }
-OBD_COLD static void crafter_raw_once(unsigned epoch){
+OBD_COLD static void crafter_raw_once(unsigned epoch,bool automatic){
     vlinker_follow_result_t f={.status=VR_STOP};
     vlinker_lt3_result_t *body=calloc(1,sizeof *body);
     vlinker_extra_result_t *extra=calloc(1,sizeof *extra);
@@ -1524,13 +1553,21 @@ OBD_COLD static void crafter_raw_once(unsigned epoch){
        xSemaphoreTake(s_txn_lock,0)==pdTRUE){
         bench_raw_owner_t owner={.epoch=epoch,.drops=atomic_load(&s_raw_rx_drops),.sync=true};
         vlinker_raw_io_t io={&owner,bench_now,bench_active,bench_command,bench_event,bench_quiet,bench_reply_times};
+#if CONFIG_IDF_TARGET_ESP32S3
+        vlinker_lt3_collect_guarded_run(&io,body,automatic?crafter_auto_claim:NULL);
+#else
         vlinker_lt3_collect_run(&io,body);
+#endif
         restored=body->restored&&bench_active(&owner);
-        if(restored){
+        if(restored&&(!automatic||owner.auto_claimed)){
+            /* Parked state loss cancels the rest of commissioning. */
+            f.status=body->parked_lost?VR_INVALID:VR_STOP;
             crafter_save_body(body,start_ms);
             sched_kick();
-            f=vlinker_follow_full_run(&io,true,extra);
-            restored=f.restored&&bench_active(&owner);
+            if(!body->parked_lost){
+                f=vlinker_follow_full_run(&io,true,extra);
+                restored=f.restored&&bench_active(&owner);
+            }
         }
         if(!restored){s_halt=true;atomic_store(&s_raw_fenced,true);}
         s_cur_header[0]=0;
@@ -1556,6 +1593,9 @@ OBD_COLD static void crafter_raw_once(unsigned epoch){
 
 static void obd_task(void *arg)
 {
+#if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
+    bool auto_boot_used=false;
+#endif
     for (;;) {
         xEventGroupWaitBits(s_ev, LINK_UP_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
         vTaskDelay(pdMS_TO_TICKS(300));
@@ -1646,6 +1686,13 @@ static void obd_task(void *arg)
         sdlog_meta_set_ml(ml_model_key(ml_model_active()), suppress_factory?1.0f:rev_cal_factor());
         diesel_summary();
         char resp[64];
+#if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
+        crafter_auto_t auto_state;
+        crafter_auto_init(&auto_state,(uint64_t)(esp_timer_get_time()/1000));
+        auto_state.closed=auto_boot_used||!crafter_auto_pending();
+        auto_boot_used=true; /* do not rearm on reconnect, reinitialization or later stop */
+        bool auto_queued=false;
+#endif
         s_in_drive = true;
 
         while (s_link_up && drive_epoch==s_link_epoch && !s_halt && !s_explore_req) {
@@ -1655,7 +1702,18 @@ static void obd_task(void *arg)
                 unsigned ticket=atomic_exchange(&s_raw_ticket,0);
                 if(ticket){
                     sched_set_expected(poll_job,false);
-                    crafter_raw_once(ticket);
+#if CONFIG_IDF_TARGET_ESP32S3
+                    bool automatic=auto_queued;
+#else
+                    bool automatic=false;
+#endif
+                    if(automatic)show_prompt("Crafter auto reading. Stay parked!",260000);
+                    crafter_raw_once(ticket,automatic);
+                    if(automatic){
+                        int st=atomic_load(&s_raw_last_status);
+                        show_prompt(st==VR_OK?"Crafter read complete. SD check later.":
+                            "Crafter read ended. Check SD.",15000);
+                    }
                     break; /* close the session and perform ordinary initialisation again */
                 }
                 atomic_store(&s_raw_busy,false);
@@ -1904,6 +1962,16 @@ static void obd_task(void *arg)
 #endif
                 pattern_step(&snap);
                 sdlog_write_row(&snap);
+#if CONFIG_IDF_TARGET_ESP32S3 && !BOARD_MOSAICO
+                if(crafter_auto_step(&auto_state,(uint64_t)(esp_timer_get_time()/1000),
+                    cycle_field(F_speed)&&OBD_HAS(&snap,F_speed),snap.f[F_speed],
+                    cycle_field(F_rpm)&&OBD_HAS(&snap,F_rpm),snap.f[F_rpm],
+                    sdlog_ok()&&custom_read_active()&&!sched_safe_mode()&&
+                    !atomic_load(&s_raw_busy)&&!atomic_load(&s_raw_fenced)&&!atomic_load(&s_raw_ticket))){
+                    auto_queued=elm_crafter_request();
+                    if(auto_queued)ESP_LOGI(TAG,"Crafter one-shot automatic commissioning queued");
+                }
+#endif
                 diesel_store_checkpoint((uint32_t)(esp_timer_get_time()/1000),false);
             }else{
                 diesel_prev.valid=diesel_prev_raw.valid=false;

@@ -56,7 +56,7 @@ vlinker_follow_result_t vlinker_follow_all_run(const vlinker_raw_io_t *io,bool i
 unsigned vlinker_follow_selftest(void);
 
 // R03 parked acquisition: fixed ordinary measurement groups and known LT3 routes.
-// Never driven automatically. Result storage supplied by caller, not by OBD stack.
+// Only bounded commissioning or explicit stationary invocation. Results supplied by caller.
 #define VLINKER_EXTRA_COUNT 70u
 typedef struct {
     unsigned groups_ok, failed_group;
@@ -73,8 +73,12 @@ typedef struct {
 } vlinker_lt3_row_t;
 typedef struct {
     unsigned count, positives;
-    bool restored, baseline;
+    bool restored, baseline, parked_lost;
     int status;
     vlinker_lt3_row_t rows[LT3_MAX_ROWS];
 } vlinker_lt3_result_t;
 void vlinker_lt3_collect_run(const vlinker_raw_io_t *,vlinker_lt3_result_t *);
+
+/* Guard called once only after the exact adapter/ECU/stopped-idle preflight,
+ * before any manufacturer request. False restores ordinary OBD without LT3. */
+void vlinker_lt3_collect_guarded_run(const vlinker_raw_io_t *,vlinker_lt3_result_t *,bool (*permit)(void *));

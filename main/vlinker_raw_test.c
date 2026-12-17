@@ -828,14 +828,20 @@ static int lt3_read(job_t *j,const lt3_route_t *r,uint8_t svc,uint8_t sel,
     out->positives++;
     return VR_OK;
 }
-void vlinker_lt3_collect_run(const vlinker_raw_io_t *io,vlinker_lt3_result_t *out){
+void vlinker_lt3_collect_guarded_run(const vlinker_raw_io_t *io,vlinker_lt3_result_t *out,bool (*permit)(void *)){
     if(!out)return;
     memset(out,0,sizeof *out);out->status=VR_STOP;
     if(!io||!io->active||!io->now_ms||!io->command||!io->active(io->ctx))return;
     job_t j={.io=io,.end=io->now_ms(io->ctx)+60000,.idle=true};
-    if(tx(&j,"VTI",limit(&j,3000))&&!strcmp(j.text,"vLinker FS v2.3.24")&&
-       base(&j,limit(&j,12000),true)){
-        out->baseline=true;out->status=VR_OK;
+    if(!tx(&j,"VTI",limit(&j,3000)))return;
+    if(strcmp(j.text,"vLinker FS v2.3.24")){
+        /* VTI did not alter adapter state. Do not reset a different adapter. */
+        out->restored=true;return;
+    }
+    if(base(&j,limit(&j,12000),true)){
+        out->baseline=true;
+        if(permit&&!permit(io->ctx))goto restore;
+        out->status=VR_OK;
         for(unsigned i=0;i<sizeof lt3_routes/sizeof *lt3_routes;i++){
             const lt3_route_t *r=&lt3_routes[i];
             if(!io->active(io->ctx)||io->now_ms(io->ctx)+5000>=j.end||
@@ -866,10 +872,14 @@ next_route:
                route redefines its FC header. No motion monitoring within reply. */
             if(at(&j,"ATFCSM0",limit(&j,2000))!=VR_OK||
                at(&j,"ATSH7DF",limit(&j,2000))!=VR_OK||
-               at(&j,"ATCRA",limit(&j,2000))!=VR_OK||
-               !parked_state(&j,limit(&j,5000))){out->status=VR_INVALID;break;}
+               at(&j,"ATCRA",limit(&j,2000))!=VR_OK){out->status=VR_INVALID;break;}
+            if(!parked_state(&j,limit(&j,5000))){out->status=VR_INVALID;out->parked_lost=true;break;}
         }
     }
+restore:
     if(io->active(io->ctx))out->restored=base(&j,io->now_ms(io->ctx)+12000,false);
     if(!out->restored)out->status=VR_STOP;
+}
+void vlinker_lt3_collect_run(const vlinker_raw_io_t *io,vlinker_lt3_result_t *out){
+    vlinker_lt3_collect_guarded_run(io,out,NULL);
 }
