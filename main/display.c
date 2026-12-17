@@ -350,7 +350,7 @@ static void build_page0(void)
     lv_obj_set_pos(lbl_speed, 6, 107);
 
     /* 2x2 tiles */
-    static const char *caps[4] = {"CAR TEMP " "\xC2\xB0" "C", "BATTERY V", "KM/L", "FUEL %"};   /* CAR TEMP = coolant, as car dashboards show it */
+    static const char *caps[4] = {"CAR TEMP " "\xC2\xB0" "C", "BATTERY V", "AVG L/100", "FUEL %"};   /* CAR TEMP = coolant, as car dashboards show it */
     for (int i = 0; i < 4; i++) {
         int x = 8 + (i % 2) * 80, y = 156 + (i / 2) * 52;
         make_tile(scr0, x, y, 76, 48, caps[i], &tile_val[i], &tile_cap[i]);
@@ -1108,14 +1108,15 @@ static void refresh_cb(lv_timer_t *t)
     } else if (live && OBD_HAS(o, F_modv)) lv_label_set_text_fmt(tile_val[1], "%.1f", o->f[F_modv]);
     else lv_label_set_text(tile_val[1], "--");
 
-    /* economy: the drive's average, or the instant value until enough is counted; amber when it rests on the model */
-    if (new_units) lv_label_set_text(tile_cap[2], un == UNITS_METRIC ? "KM/L" : un == UNITS_UK ? "MPG (UK)" : "MPG");
-    if (new_units) lv_label_set_text(tile_cap[0], un == UNITS_US ? "CAR TEMP \xC2\xB0" "F" : "CAR TEMP \xC2\xB0" "C");
+    /* Never substitute instantaneous economy for the trip average. */
+    lv_label_set_text(tile_cap[2], un == UNITS_METRIC ? "AVG L/100" : un == UNITS_UK ? "AVG MPG UK" : "AVG MPG");
+    if (new_units) lv_label_set_text(tile_cap[0], un == UNITS_US ? "CAR TEMP F" : "CAR TEMP C");
     {
-        float kpl = o->econ_trip_kpl >= 0 ? o->econ_trip_kpl : o->econ_inst_kpl;
-        if (live && kpl >= 0) {
-            lv_label_set_text_fmt(tile_val[2], "%.1f", (double)econ_to_unit(kpl, un));
-            lv_obj_set_style_text_color(tile_val[2], lv_color_hex(econ_src_is_estimate((fuel_src_t)o->fuel_src) ? C_WARN : C_TEXT), 0);
+        float kpl = o->econ_trip_kpl;
+        if (live && isfinite(kpl) && kpl > 0) {
+            double value = un == UNITS_METRIC ? 100.0 / kpl : econ_to_unit(kpl, un);
+            lv_label_set_text_fmt(tile_val[2], "%.1f", value);
+            lv_obj_set_style_text_color(tile_val[2], lv_color_hex(o->diesel_fuel || econ_src_is_estimate((fuel_src_t)o->fuel_src) ? C_WARN : C_TEXT), 0);
         } else { lv_label_set_text(tile_val[2], "--"); lv_obj_set_style_text_color(tile_val[2], lv_color_hex(C_TEXT), 0); }
     }
     if (live && OBD_HAS(o, F_fuel_level)) lv_label_set_text_fmt(tile_val[3], "%d", (int)o->f[F_fuel_level]);
